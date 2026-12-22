@@ -43,6 +43,12 @@ type Finding struct {
 	Rule string `json:"rule"`
 	// Identity distinguishes independent findings of the same rule (for example SLOs).
 	Identity string `json:"identity,omitempty"`
+	// About names the one workload ("ns/Kind/name") or node ("node/<name>")
+	// a finding is about, and AboutNS its namespace. Empty for findings
+	// that list whatever is affected at the moment: their first subject
+	// changes all the time and does not identify them.
+	About   string `json:"-"`
+	AboutNS string `json:"-"`
 
 	// hint as the rule wrote it, with <pod>, <deployment> and <workload>
 	// placeholders (Hint has them filled in for the first subject)
@@ -217,8 +223,8 @@ func ruleCrashes(v *View) []Finding {
 			Severity: SevCrit, Category: "crash",
 			Title:    fmt.Sprintf("%s crashed %s: %s", c.Endpoint.Display(), Ago(c.Time), c.Reason),
 			Hint:     fmt.Sprintf("kubectl capybara why-crash %s", c.Endpoint.Display()),
-			Subjects: []string{c.Endpoint.ID},
-			Score:    float64(c.Time.Unix()),
+			Subjects: []string{c.Endpoint.ID}, About: c.Endpoint.WorkloadKey(), AboutNS: c.Endpoint.Namespace,
+			Score: float64(c.Time.Unix()),
 		}
 		for _, e := range lastN(c.Events, 4) {
 			f.Detail = append(f.Detail, fmt.Sprintf("%s  %s", e.Time.Format("15:04:05.000"), e.Message))
@@ -278,10 +284,9 @@ func ruleOOMAndMemory(v *View) []Finding {
 	var near, reclaim []string
 	var nearSubj, reclaimSubj []string
 	for _, e := range v.PodEntities() {
-		if r := e.Stats.Res; r != nil && r.MemMax > 0 {
-			ratio := float64(r.MemCurrent) / float64(r.MemMax)
-			if ratio >= v.th("memory-near-limit-ratio") {
-				near = append(near, fmt.Sprintf("%s: %s of %s (%s)", e.Endpoint.Display(), Bytes(float64(r.MemCurrent)), Bytes(float64(r.MemMax)), Pct(ratio)))
+		if e.Stats.Res != nil {
+			if l, ctr := v.MemoryOf(e); l.Limit > 0 && l.Ratio() >= v.th("memory-near-limit-ratio") {
+				near = append(near, fmt.Sprintf("%s%s: %s of %s (%s)", e.Endpoint.Display(), InContainer(ctr), Bytes(float64(l.Current)), Bytes(float64(l.Limit)), Pct(l.Ratio())))
 				nearSubj = append(nearSubj, e.ID)
 			}
 		}
@@ -410,14 +415,15 @@ func ruleDNSSlow(v *View) []Finding {
 	}
 	// server side: CoreDNS replica outliers
 	type srv struct {
-		id, name string
-		p99      float64
-		n        uint64
+		id, name  string
+		about, ns string
+		p99       float64
+		n         uint64
 	}
 	var servers []srv
 	for _, e := range sortedEntities(v) {
 		if d := e.Stats.DNSServer; d != nil && d.Lat.Count >= 20 {
-			servers = append(servers, srv{e.ID, e.Endpoint.Display(), d.Lat.P99(), d.Lat.Count})
+			servers = append(servers, srv{e.ID, e.Endpoint.Display(), e.Endpoint.WorkloadKey(), e.Endpoint.Namespace, d.Lat.P99(), d.Lat.Count})
 		}
 	}
 	if len(servers) >= 2 {
@@ -432,8 +438,8 @@ func ruleDNSSlow(v *View) []Finding {
 			if s.p99 > 3*median && s.p99 > 20e3 {
 				out = append(out, Finding{Severity: SevWarn, Category: "dns", Identity: "replica|" + s.id,
 					Title:    fmt.Sprintf("DNS server replica %s is slow: p99 %s vs median %s", s.name, Dur(s.p99), Dur(median)),
-					Subjects: []string{s.id},
-					Hint:     "the replica may be CPU throttled or on a noisy node; check its CPU limits and node", Score: s.p99})
+					Subjects: []string{s.id}, About: s.about, AboutNS: s.ns,
+					Hint: "the replica may be CPU throttled or on a noisy node; check its CPU limits and node", Score: s.p99})
 			}
 		}
 	}
@@ -523,10 +529,10 @@ func ruleRetrans(v *View) []Finding {
 			r := nodeRetrans[n]
 			if float64(r) > 3*median && v.PerSec(r) > 0.2 {
 				out = append(out, Finding{Severity: SevWarn, Category: "network", Identity: "node|" + n,
-					Subjects: []string{"node:" + n},
-					Title:    fmt.Sprintf("node %s has elevated TCP retransmits: %s/s (cluster median %s/s)", n, Rate(v.PerSec(r)), Rate(median/v.Seconds())),
-					Hint:     "suspect the node's NIC, its host network, or an overloaded node; compare with `kubectl capybara nodes`",
-					Score:    float64(r)})
+					Subjects: []string{"node:" + n}, About: "node/" + n,
+					Title: fmt.Sprintf("node %s has elevated TCP retransmits: %s/s (cluster median %s/s)", n, Rate(v.PerSec(r)), Rate(median/v.Seconds())),
+					Hint:  "suspect the node's NIC, its host network, or an overloaded node; compare with `kubectl capybara nodes`",
+					Score: float64(r)})
 			}
 		}
 	}
@@ -644,18 +650,18 @@ func ruleConntrack(v *View) []Finding {
 				}
 				out = append(out, Finding{Severity: sev, Category: "network",
 					Title: fmt.Sprintf("node %s conntrack table %s full (%d/%d)", n.Name, Pct(r), s.ConntrackCount, s.ConntrackMax),
-					Hint:  "new connections will be dropped when full; raise net.netfilter.nf_conntrack_max or reduce connection churn", Score: r, Identity: "node|" + n.Name + "|table", Subjects: []string{"node:" + n.Name}})
+					Hint:  "new connections will be dropped when full; raise net.netfilter.nf_conntrack_max or reduce connection churn", Score: r, Identity: "node|" + n.Name + "|table", Subjects: []string{"node:" + n.Name}, About: "node/" + n.Name})
 			}
 		}
 		if s.ConntrackDrop+s.ConntrackEarlyDrop > 0 {
 			out = append(out, Finding{Severity: SevCrit, Category: "network",
 				Title: fmt.Sprintf("node %s dropped %d packets because conntrack was full", n.Name, s.ConntrackDrop+s.ConntrackEarlyDrop), Score: 1,
-				Hint: "raise net.netfilter.nf_conntrack_max on the node and look for clients opening a connection per request (connection churn)", Identity: "node|" + n.Name + "|drops", Subjects: []string{"node:" + n.Name}})
+				Hint: "raise net.netfilter.nf_conntrack_max on the node and look for clients opening a connection per request (connection churn)", Identity: "node|" + n.Name + "|drops", Subjects: []string{"node:" + n.Name}, About: "node/" + n.Name})
 		}
 		if s.ConntrackInsertFailed > 0 {
 			out = append(out, Finding{Severity: SevWarn, Category: "network",
 				Title: fmt.Sprintf("node %s: %d conntrack insert failures (SNAT source port races)", n.Name, s.ConntrackInsertFailed),
-				Hint:  "typically causes random 1s/5s connect delays to Services; consider --random-fully masquerading or NodeLocal DNSCache for DNS", Score: float64(s.ConntrackInsertFailed), Identity: "node|" + n.Name + "|insert", Subjects: []string{"node:" + n.Name}})
+				Hint:  "typically causes random 1s/5s connect delays to Services; consider --random-fully masquerading or NodeLocal DNSCache for DNS", Score: float64(s.ConntrackInsertFailed), Identity: "node|" + n.Name + "|insert", Subjects: []string{"node:" + n.Name}, About: "node/" + n.Name})
 		}
 	}
 	return out
@@ -749,9 +755,13 @@ func ruleCrossZone(v *View) []Finding {
 }
 
 func ruleAPIServer(v *View) []Finding {
+	// A connection to the Service is seen by its client and, when the API
+	// server's node has an agent, by the server as well: the same traffic.
+	// The client's view is complete; the server's stands in without it.
+	type traffic struct{ conns, bytes uint64 }
 	type agg struct {
-		conns, bytes uint64
-		subjects     []string
+		client, server traffic
+		subjects       []string
 	}
 	by := map[string]*agg{}
 	for _, e := range v.Edges {
@@ -765,15 +775,23 @@ func ruleAPIServer(v *View) []Finding {
 			a = &agg{}
 			by[k] = a
 		}
-		a.conns += e.Stats.Connects
-		a.bytes += e.Stats.BytesRx + e.Stats.BytesTx
+		t := &a.client
+		if e.Side == "server" {
+			t = &a.server
+		}
+		t.conns += e.Stats.Connects
+		t.bytes += e.Stats.BytesRx + e.Stats.BytesTx
 		addSubject(&a.subjects, e.Client.ID)
 	}
 	var lines []string
 	subjByLine := map[string][]string{}
 	var score float64
 	for k, a := range by {
-		cr, br := v.PerSec(a.conns), v.PerSec(a.bytes)
+		t := a.client
+		if t == (traffic{}) {
+			t = a.server
+		}
+		cr, br := v.PerSec(t.conns), v.PerSec(t.bytes)
 		if cr > 1 || br > 1<<20 {
 			line := fmt.Sprintf("%s: %s connections/s, %s/s", k, Rate(cr), Bytes(br))
 			lines = append(lines, line)
@@ -837,14 +855,15 @@ func ruleThrottle(v *View) []Finding {
 	var score float64
 	for _, e := range v.PodEntities() {
 		r := e.Stats.Res
-		if r == nil || r.Periods < 10 {
+		if r == nil {
 			continue
 		}
-		pct := float64(r.Throttled) / float64(r.Periods)
-		if pct < v.th("cpu-throttled-ratio") {
+		t, ctr := v.ThrottlingOf(e)
+		pct := t.Ratio()
+		if t.Periods < 10 || pct < v.th("cpu-throttled-ratio") {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%s: throttled in %s of CFS periods (%s throttled, limit %dm)", e.Endpoint.Display(), Pct(pct), Dur(float64(r.ThrottledUs)), r.CPUQuotaMilli))
+		lines = append(lines, fmt.Sprintf("%s%s: throttled in %s of CFS periods (%s throttled, limit %dm)", e.Endpoint.Display(), InContainer(ctr), Pct(pct), Dur(float64(t.ThrottledUs)), t.QuotaMilli))
 		subj = append(subj, e.ID)
 		score += pct
 	}
@@ -875,10 +894,38 @@ func ruleDisk(v *View) []Finding {
 		Hint: "check volume IOPS/throughput limits and noisy neighbours on the same disk (`kubectl capybara nodes`)", Score: float64(len(lines))}}
 }
 
+// workloadLinks returns which workload (first) was seen connecting to which
+// (second), directly or through a Service.
+func workloadLinks(v *View) map[[2]string]bool {
+	links := map[[2]string]bool{}
+	backends := map[string][]string{} // Service -> workloads behind it
+	for _, e := range v.Edges {
+		c := e.Client.WorkloadKey()
+		if e.Server.Kind != KindService {
+			links[[2]string{c, e.Server.WorkloadKey()}] = true
+			continue
+		}
+		wls, ok := backends[e.Server.ID]
+		if !ok {
+			if s := v.Meta.Service(e.Server.Namespace, e.Server.Name); s != nil {
+				for _, p := range v.Meta.PodsOfService(s) {
+					addSubject(&wls, v.podEndpoint(p).WorkloadKey())
+				}
+			}
+			backends[e.Server.ID] = wls
+		}
+		for _, wl := range wls {
+			links[[2]string{c, wl}] = true
+		}
+	}
+	return links
+}
+
 // ruleHTTP reports failing and slow routes per workload. A call observed on
 // both ends is reported once, on the server (with the callers it fails
 // for); the client side is only reported for servers that are not observed
-// (external APIs, TLS).
+// (external APIs, TLS). Sharing a route is not enough to be the same call,
+// everybody serves "POST /": the client must be connected to that server.
 func ruleHTTP(v *View) []Finding {
 	type agg struct {
 		workload, role, method, path string
@@ -889,7 +936,7 @@ func ruleHTTP(v *View) []Finding {
 		subj                         string // first pod, for the finding's subject
 	}
 	by := map[string]*agg{}
-	servers := map[string]bool{} // method+path served by an observed workload with errors
+	servers := map[string][]string{} // method+path -> observed workloads serving it with errors
 	for _, e := range sortedEntities(v) {
 		for _, ep := range e.Stats.HTTP {
 			k := e.Endpoint.WorkloadKey() + "\x00" + ep.Role + " " + ep.Method + " " + ep.Path
@@ -910,17 +957,31 @@ func ruleHTTP(v *View) []Finding {
 		return a.ep.Count >= 10 && ratio(float64(a.ep.Errors()), float64(a.ep.Count)) > threshold
 	}
 	keys := make([]string, 0, len(by))
-	for k, a := range by {
+	for k := range by {
 		keys = append(keys, k)
-		if a.role == "server" && failing(a) {
-			servers[a.method+" "+a.path] = true
-		}
 	}
 	sort.Strings(keys)
-	callers := map[string][]string{} // method+path -> client workloads seeing the errors
 	for _, k := range keys {
-		if a := by[k]; a.role == "client" && failing(a) && servers[a.method+" "+a.path] {
-			callers[a.method+" "+a.path] = append(callers[a.method+" "+a.path], a.workload)
+		if a := by[k]; a.role == "server" && failing(a) {
+			servers[a.method+" "+a.path] = append(servers[a.method+" "+a.path], a.workload)
+		}
+	}
+	callers := map[string][]string{} // key of the server's route -> client workloads seeing the errors
+	covered := map[*agg]bool{}       // client side of a call reported on the server
+	if len(servers) > 0 {
+		links := workloadLinks(v)
+		for _, k := range keys {
+			a := by[k]
+			if a.role != "client" || !failing(a) {
+				continue
+			}
+			for _, srv := range servers[a.method+" "+a.path] {
+				if links[[2]string{a.workload, srv}] {
+					covered[a] = true
+					sk := srv + "\x00server " + a.method + " " + a.path
+					callers[sk] = append(callers[sk], a.workload)
+				}
+			}
 		}
 	}
 	var out []Finding
@@ -933,7 +994,7 @@ func ruleHTTP(v *View) []Finding {
 			continue
 		}
 		route := a.method + " " + a.path
-		if failing(a) && !(a.role == "client" && servers[route]) {
+		if failing(a) && !covered[a] {
 			r := ratio(float64(a.ep.Errors()), float64(a.ep.Count))
 			if r > 0.1 {
 				sev = SevCrit
@@ -945,7 +1006,7 @@ func ruleHTTP(v *View) []Finding {
 			if a.pods > 1 && a.worst != nil && a.worstRatio >= 1.5*r {
 				line += fmt.Sprintf("; worst replica %s %s", a.worst.Endpoint.Display(), Pct(a.worstRatio))
 			}
-			if c := callers[route]; len(c) > 0 {
+			if c := callers[k]; len(c) > 0 {
 				line += "; callers affected: " + strings.Join(top(c, 3), ", ")
 			}
 			errLines = append(errLines, line)
@@ -1092,11 +1153,11 @@ func ruleOOMRisk(v *View) []Finding {
 			sev = SevCrit
 		}
 		out = append(out, Finding{Severity: sev, Category: "memory",
-			Title: fmt.Sprintf("%s will hit its memory limit in ~%s", r.Endpoint.Display(), r.ETA.Round(time.Minute)),
+			Title: fmt.Sprintf("%s will hit its memory limit in ~%s", r.Name(), r.ETA.Round(time.Minute)),
 			Detail: []string{fmt.Sprintf("%s of %s, growing %s/min (linear fit R²=%.2f)",
 				Bytes(float64(r.Current)), Bytes(float64(r.Limit)), Bytes(r.BytesPerSec*60), r.R2)},
 			Hint:     "a steady climb towards the limit usually means a leak or an unbounded cache; the OOM killer will restart the container",
-			Subjects: []string{r.Endpoint.ID}, Score: -r.ETA.Seconds()})
+			Subjects: []string{r.Endpoint.ID}, About: r.Endpoint.WorkloadKey(), AboutNS: r.Endpoint.Namespace, Score: -r.ETA.Seconds()})
 	}
 	return out
 }
@@ -1192,9 +1253,9 @@ func ruleSlowNodes(v *View) []Finding {
 		p50 := slow[n]
 		out = append(out, Finding{Severity: SevWarn, Category: "network", Identity: "node|" + n,
 			Title:    fmt.Sprintf("node %s: network latency to other nodes is high (median RTT p50 %s)", n, Dur(p50)),
-			Subjects: []string{"node:" + n},
-			Hint:     "compare with `kubectl capybara nodes` (latency matrix): a single slow row/column points at that node's NIC, host network or overload",
-			Score:    p50})
+			Subjects: []string{"node:" + n}, About: "node/" + n,
+			Hint:  "compare with `kubectl capybara nodes` (latency matrix): a single slow row/column points at that node's NIC, host network or overload",
+			Score: p50})
 	}
 	return out
 }
@@ -1250,8 +1311,12 @@ func ruleRightsizing(v *View) []Finding {
 				savings += r.MonthlyUSD
 			}
 		case "under":
-			under = append(under, fmt.Sprintf("%s: peak %.0fm CPU vs request %dm, memory peak %s vs limit %s",
-				r.Workload, r.CPUPeak, r.CPUReq, Bytes(r.MemPeak), Bytes(float64(r.MemLim))))
+			line := fmt.Sprintf("%s: peak %.0fm CPU vs request %dm, memory peak %s vs limit %s",
+				r.Workload, r.CPUPeak, r.CPUReq, Bytes(r.MemPeak), Bytes(float64(r.MemLim)))
+			if r.OOMKills > 0 {
+				line += fmt.Sprintf(", OOM-killed %d time(s)", r.OOMKills)
+			}
+			under = append(under, line)
 			addSubject(&underSubj, idsByWorkload[r.Workload]...)
 		}
 	}

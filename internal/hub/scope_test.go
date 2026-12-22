@@ -1,8 +1,13 @@
 package hub
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"testing"
 	"time"
+
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/galq5/kubecapybara/internal/k8smeta"
 	"github.com/galq5/kubecapybara/internal/model"
@@ -126,14 +131,32 @@ func TestPruneMeta(t *testing.T) {
 	}
 }
 
-// Without metadata a namespace filter cannot decide membership; keep the
-// data (the caller reports the metadata error) instead of dropping all of it.
-func TestApplyNamespaceWithoutMetaKeepsData(t *testing.T) {
-	in := testSnaps()
-	out := Apply(in, nil, Scope{Namespace: "shop"})
-	p, e := count(out)
-	if p != 5 || e != 4 {
-		t.Fatalf("without metadata: got %d pairs %d entities, want all 5/4", p, e)
+// Without metadata nobody can tell which namespace a pod is in: showing it
+// anyway would present other namespaces' data as this one's.
+func TestApplyNamespaceWithoutMetaShowsNothing(t *testing.T) {
+	if p, e := count(Apply(testSnaps(), nil, Scope{Namespace: "shop"})); p != 0 || e != 0 {
+		t.Fatalf("got %d pairs %d entities of unknown namespaces", p, e)
+	}
+}
+
+// Every refresh of a dashboard asks for a new range: results must not pile
+// up in the cache after their TTL.
+func TestSnapshotCacheDropsExpiredResults(t *testing.T) {
+	h, err := New(Config{AgentNamespace: "c", AgentSelector: "a=b", CacheTTL: 20 * time.Millisecond}, fake.NewClientset(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now()
+	for i := 0; i < 50; i++ {
+		to := base.Add(time.Duration(i) * time.Second)
+		h.Snapshots(context.Background(), to.Add(-time.Minute), to, false)
+	}
+	left := func() int { h.cacheMu.Lock(); defer h.cacheMu.Unlock(); return len(h.cache) }
+	for i := 0; i < 200 && left() > 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := left(); n != 0 {
+		t.Fatalf("%d expired results still in memory", n)
 	}
 }
 

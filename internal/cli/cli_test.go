@@ -148,3 +148,20 @@ func TestAgentModeKeepsMetadataOnReloadFailure(t *testing.T) {
 		t.Fatalf("a cluster that never answered is tried again (%d calls)", calls)
 	}
 }
+
+// Without metadata nobody knows which pods are in a namespace: say so
+// instead of showing every namespace, or nothing.
+func TestNamespaceNeedsMetadata(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"node":"a","entities":{"pod:x":{}}}`)
+	}))
+	defer srv.Close()
+	root := NewRoot("test")
+	root.SetArgs([]string{"doctor", "-n", "shop", "--agent", srv.URL})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "needs Kubernetes metadata") {
+		t.Fatalf("got %v", err)
+	}
+}

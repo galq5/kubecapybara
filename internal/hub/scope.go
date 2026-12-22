@@ -52,11 +52,11 @@ func (r resolver) ipNS(ip string) string {
 }
 
 func (r resolver) keepEntity(id string) bool {
-	return r.ns == "" || r.meta == nil || r.entityNS(id) == r.ns
+	return r.ns == "" || r.entityNS(id) == r.ns
 }
 
 func (r resolver) keepPair(p *model.Pair) bool {
-	return r.ns == "" || r.meta == nil || r.entityNS(p.Owner) == r.ns || r.ipNS(p.Client) == r.ns || r.ipNS(p.Server) == r.ns
+	return r.ns == "" || r.entityNS(p.Owner) == r.ns || r.ipNS(p.Client) == r.ns || r.ipNS(p.Server) == r.ns
 }
 
 type flowKey struct {
@@ -103,7 +103,7 @@ func entityLoad(e *model.EntityStats) uint64 {
 func entityProblems(e *model.EntityStats) uint64 {
 	var v uint64
 	if e.Res != nil {
-		v += e.Res.OOMKills*1_000_000 + e.Res.Throttled
+		v += e.Res.OOMKills*1_000_000 + e.Res.WorstThrottling().Throttled
 	}
 	for _, n := range e.ConnErrors {
 		v += n
@@ -150,7 +150,9 @@ func topKeys[K comparable](scores map[K][2]uint64, n int) map[K]bool {
 	return out
 }
 
-// Apply returns scoped copies of snaps. The input snapshots (shared through
+// Apply returns scoped copies of snaps. A namespace scope needs meta: what
+// cannot be placed in the namespace is left out, never shown as if it
+// belonged there. The input snapshots (shared through
 // the cache) are never modified; stats objects are shared read-only.
 func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snapshot {
 	if !sc.Active() {
@@ -217,7 +219,7 @@ func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snaps
 		// Things tied to an entity follow the namespace filter only: they are
 		// rare and matter even for otherwise quiet pods (crashes, OOMs).
 		for _, d := range s.Drops {
-			if r.ns == "" || r.meta == nil || r.ipNS(d.Src) == r.ns || r.ipNS(d.Dst) == r.ns {
+			if r.ns == "" || r.ipNS(d.Src) == r.ns || r.ipNS(d.Dst) == r.ns {
 				c.Drops = append(c.Drops, d)
 				ips[d.Src], ips[d.Dst] = true, true
 			}

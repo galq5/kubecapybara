@@ -61,7 +61,7 @@ render your own cluster with `--from-file <bundle.json>`.
 | Who hammers the API server? | `doctor` | Connections/bytes from each workload to the `kubernetes` Service |
 | Are calls failing or choppy? | `voip` | SIP (FreeSWITCH, Asterisk, Kamailio, SBCs): attempts, answer ratio, 5xx/6xx and timeouts, post-dial delay, retransmissions, active calls; RTP: packet loss, jitter (RFC 3550, computed in-kernel per stream) and one-way audio, next to the pod's CPU wait (opt-in `--voip`) |
 | Where is the CPU going? | `profile <pod>` | On-demand, cgroup-filtered CPU sampling with symbolization (kernel, ELF, Go pclntab); folded stacks for flame graphs |
-| What NetworkPolicy do I need? | `netpol deploy/x` | Generates a policy allowing exactly the observed ingress/egress (+ DNS) |
+| What NetworkPolicy do I need? | `netpol deploy/x` | Generates a policy allowing exactly the observed TCP ingress/egress (+ DNS); refuses when it knows of traffic the policy would block (`--allow-partial`) |
 
 The doctor runs ~25 rules over all of this: connection churn (no keep-alive),
 ephemeral port exhaustion, conntrack table pressure and SNAT insert races,
@@ -266,22 +266,30 @@ need `get` on `services/proxy` in the agent namespace (bound for
 
 `--set controller.enabled=true` adds a single-replica Deployment
 (`capybara-controller`, same image) that runs the doctor every minute over the
-last 5 minutes and keeps one `CapyFinding` object per rule and workload:
+last 5 minutes and keeps its findings as `CapyFinding` objects:
 
 ```bash
 kubectl get capyfindings -A          # short name: capyf
 NAMESPACE  NAME                     SEVERITY  CATEGORY  STATE     TITLE                                   LAST-SEEN  AGE
-shop       cpu-throttling-1c9e2a7b  CRIT      cpu       Active    shop/api throttled in 62% of CFS periods 20s        14m
+shop       crash-1c9e2a7b           CRIT      crash     Active    shop/api-7d9f crashed 20s ago: OOM killed 20s       14m
 shop       slo-burn-5d01f3c2        WARN      slo       Resolved  checkout-latency burning budget 6.1x     12m        2h
-kubectl get capyf -n shop cpu-throttling-1c9e2a7b -o yaml   # details, hint, firstSeen, occurrences
+capybara   cpu-throttling-7f20b1d4  WARN      cpu       Active    CPU throttling (limits too low for ...)  20s        3h
+kubectl get capyf -n shop crash-1c9e2a7b -o yaml   # details, hint, firstSeen, occurrences
 ```
 
 A finding is `Active` while the doctor reports it, becomes `Resolved` after
 `controller.resolveAfter` (10m) without it and is deleted after
-`controller.keepResolved` (1h). Findings about a pod live in the pod's
-namespace, so namespace RBAC applies to who can see them; cluster-wide ones go
-to the release namespace. Only `minSeverity` (default `warn`) and above are
-stored.
+`controller.keepResolved` (1h). Only `minSeverity` (default `warn`) and above
+are stored.
+
+* Crashes, pods about to run out of memory and SLOs get an object per workload,
+  in the workload's namespace, so namespace RBAC applies to who can see them.
+* Node problems get an object per node, in the release namespace.
+* Everything else (throttling, HTTP and DNS errors, refused connections...) is
+  one object per rule in the release namespace that lists the affected
+  workloads. It notifies when it starts and when nothing is affected any more;
+  a workload joining the list in between updates the object without a
+  notification.
 
 The Helm release name and namespace identify which findings a controller owns.
 Standalone controllers sharing a cluster can set distinct, stable `--instance`
@@ -386,6 +394,12 @@ to join with `kube_pod_info` from kube-state-metrics.
   RTT is sampled at most every 100ms per socket. The scheduler collector runs on
   every context switch, which is the main cost on very busy nodes; disable it
   with `--disable sched` if needed.
+* Memory and CPU throttling are measured for the pod and for each container
+  against its own limits, which are what the kernel enforces; reports show the
+  container that is worst off.
+* Command lines are shown with secrets masked: password and token options,
+  `Authorization` headers, credentials in URLs, the password flags of common
+  tools. A secret passed in an unusual way still shows.
 * `--l7` hooks every `read`/`write` syscall on the node: keep it for clusters
   where that is acceptable. TLS traffic and HTTP/2 (gRPC) are not decoded.
 * Connections to a ClusterIP are seen by the client as going to the Service

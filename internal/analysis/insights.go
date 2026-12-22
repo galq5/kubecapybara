@@ -31,6 +31,7 @@ type RightsizeRow struct {
 	MonthlyUSD float64 // savings (positive) or extra cost (negative) for all pods
 	Verdict    string  // over, under, ok, no-requests
 	PeakKnown  bool    // CPU peak from 5s samples (otherwise window average)
+	OOMKills   uint64  // in the window
 }
 
 // Pricing for rightsizing estimates.
@@ -46,7 +47,9 @@ func roundUp(v, step float64) float64 { return math.Ceil(v/step) * step }
 
 // Rightsize compares measured usage with requests and limits per workload.
 // CPU recommendation: 1.2x the highest 5s sample (min 10m). Memory: 1.25x
-// the peak (min 32Mi). Short windows understate peaks: use -w 1h or more.
+// the peak (min 32Mi); a pod that was OOM-killed peaked at its limit,
+// whatever the samples in between say. Short windows understate peaks: use
+// -w 1h or more. Finished pods (Jobs) count for the peaks, not the money.
 func Rightsize(v *View, price Pricing) []RightsizeRow {
 	type agg struct {
 		row                            RightsizeRow
@@ -54,6 +57,8 @@ func Rightsize(v *View, price Pricing) []RightsizeRow {
 		cpuReq, cpuLim, memReq, memLim int64
 		peakKnown                      bool
 		cpuPods                        int // pods with a CPU measurement
+		running                        int
+		tight                          bool // a container close to its own memory limit
 	}
 	by := map[string]*agg{}
 	for _, e := range v.PodEntities() {
@@ -69,6 +74,9 @@ func Rightsize(v *View, price Pricing) []RightsizeRow {
 			by[key] = a
 		}
 		a.row.Pods++
+		if !p.Finished() {
+			a.running++
+		}
 		a.cpuReq += cpuReq
 		a.cpuLim += cpuLim
 		a.memReq += memReq
@@ -100,6 +108,15 @@ func Rightsize(v *View, price Pricing) []RightsizeRow {
 			}
 			mem = math.Max(mem, float64(s.MemCurrent))
 		}
+		if r := e.Stats.Res; r != nil {
+			for _, c := range r.Containers {
+				a.tight = a.tight || (c.MemMax > 0 && float64(c.MemPeak) > 0.9*float64(c.MemMax))
+			}
+			if r.OOMKills > 0 {
+				a.row.OOMKills += r.OOMKills
+				mem = oomPeak(r, mem, float64(memLim))
+			}
+		}
 		a.cpuPeak = math.Max(a.cpuPeak, peak)
 		a.memPeak = math.Max(a.memPeak, mem)
 	}
@@ -107,7 +124,7 @@ func Rightsize(v *View, price Pricing) []RightsizeRow {
 	var out []RightsizeRow
 	for _, a := range by {
 		r := a.row
-		n := float64(r.Pods)
+		n := float64(a.running)
 		r.CPUReq, r.CPULim = a.cpuReq/int64(r.Pods), a.cpuLim/int64(r.Pods)
 		r.MemReq, r.MemLim = a.memReq/int64(r.Pods), a.memLim/int64(r.Pods)
 		r.CPUPeak, r.MemPeak = a.cpuPeak, a.memPeak
@@ -124,7 +141,7 @@ func Rightsize(v *View, price Pricing) []RightsizeRow {
 			r.Verdict = "no-data"
 		case r.CPUReq == 0 && r.MemReq == 0:
 			r.Verdict = "no-requests"
-		case (r.CPUReq > 0 && r.CPUPeak > float64(r.CPUReq)*1.1) || (r.MemLim > 0 && r.MemPeak > 0.9*float64(r.MemLim)):
+		case (r.CPUReq > 0 && r.CPUPeak > float64(r.CPUReq)*1.1) || (r.MemLim > 0 && r.MemPeak > 0.9*float64(r.MemLim)) || a.tight || r.OOMKills > 0:
 			r.Verdict = "under"
 		case (r.CPURec > 0 && r.CPUReq > 2*r.CPURec && r.CPUReq-r.CPURec >= 100) || (r.MemRec > 0 && r.MemReq > 2*r.MemRec && r.MemReq-r.MemRec >= 128<<20):
 			r.Verdict = "over"
@@ -148,11 +165,34 @@ func Rightsize(v *View, price Pricing) []RightsizeRow {
 	return out
 }
 
+// oomPeak is the memory peak of a pod that was OOM-killed: usage races to
+// the limit between two samples, so the container closest to its limit is
+// taken to have reached it.
+func oomPeak(r *model.Resources, sampled, podLimit float64) float64 {
+	var ctr *model.ContainerRes
+	var share float64
+	for _, c := range r.Containers {
+		if c.MemMax == 0 {
+			continue
+		}
+		s := float64(c.MemPeak) / float64(c.MemMax)
+		if ctr == nil || s > share || (s == share && c.MemMax > ctr.MemMax) {
+			ctr, share = c, s
+		}
+	}
+	if ctr != nil {
+		return sampled + math.Max(0, float64(ctr.MemMax)-float64(ctr.MemPeak))
+	}
+	return math.Max(sampled, math.Max(podLimit, float64(r.MemMax)))
+}
+
 // ---------------------------------------------------------------- OOM prediction
 
-// OOMRisk is a projection of when a pod reaches its memory limit.
+// OOMRisk is a projection of when a pod, or one of its containers, reaches
+// its memory limit.
 type OOMRisk struct {
 	Endpoint    Endpoint
+	Container   string // container name when its own limit is the closer one
 	Current     uint64
 	Limit       uint64
 	BytesPerSec float64
@@ -189,49 +229,70 @@ func linearFit(ts []float64, ys []float64) (slope, r2 float64) {
 	return slope, 1 - ssr/sst
 }
 
-// OOMRisks projects memory growth of pods with a limit onto their limit.
-// Needs at least 6 samples over 60s and a clean linear trend (R² >= 0.6).
+// memPoint is one memory sample of a pod or container.
+type memPoint struct {
+	t   time.Time
+	mem uint64
+}
+
+// project fits a line through the last samples of ser. It needs at least 6
+// over 60s, a clean linear trend (R² >= 0.6) and memory left to grow into.
+func project(ser []memPoint, limit uint64) (OOMRisk, bool) {
+	if len(ser) > 60 {
+		ser = ser[len(ser)-60:]
+	}
+	if len(ser) < 6 || limit == 0 {
+		return OOMRisk{}, false
+	}
+	last := ser[len(ser)-1]
+	if last.mem == 0 || last.mem >= limit || last.t.Sub(ser[0].t) < time.Minute {
+		return OOMRisk{}, false
+	}
+	ts := make([]float64, len(ser))
+	ys := make([]float64, len(ser))
+	for i, s := range ser {
+		ts[i] = s.t.Sub(ser[0].t).Seconds()
+		ys[i] = float64(s.mem)
+	}
+	slope, r2 := linearFit(ts, ys)
+	if slope <= 0 || r2 < 0.6 {
+		return OOMRisk{}, false
+	}
+	// a nearly flat trend projects centuries ahead: do not overflow into a
+	// negative ("imminent") ETA
+	secs := math.Min(float64(limit-last.mem)/slope, 100*365*24*3600)
+	return OOMRisk{Current: last.mem, Limit: limit, BytesPerSec: slope, ETA: time.Duration(secs) * time.Second, R2: r2}, true
+}
+
+// OOMRisks projects memory growth onto the limit of the pod and onto that
+// of its container closest to its own limit: whichever is reached first.
 func OOMRisks(v *View) []OOMRisk {
 	var out []OOMRisk
 	for id, ser := range v.Series {
-		if len(ser) < 6 {
+		if len(ser) == 0 {
 			continue
 		}
 		last := ser[len(ser)-1]
-		if last.MemMax == 0 || last.MemCurrent == 0 {
+		var pod, ctr []memPoint
+		for _, s := range ser {
+			pod = append(pod, memPoint{s.Time, s.MemCurrent})
+			if s.Container != "" && s.Container == last.Container {
+				ctr = append(ctr, memPoint{s.Time, s.ContainerMem})
+			}
+		}
+		best, ok := project(pod, last.MemMax)
+		if c, cok := project(ctr, last.ContainerMax); cok && (!ok || c.ETA < best.ETA) {
+			best, ok = c, true
+			best.Container = v.ContainerName(id, last.Container)
+		}
+		if !ok {
 			continue
 		}
-		if len(ser) > 60 {
-			ser = ser[len(ser)-60:]
+		best.Endpoint = Endpoint{ID: id, Name: id}
+		if e := v.Entities[id]; e != nil {
+			best.Endpoint = e.Endpoint
 		}
-		span := ser[len(ser)-1].Time.Sub(ser[0].Time)
-		if span < time.Minute {
-			continue
-		}
-		ts := make([]float64, len(ser))
-		ys := make([]float64, len(ser))
-		for i, s := range ser {
-			ts[i] = s.Time.Sub(ser[0].Time).Seconds()
-			ys[i] = float64(s.MemCurrent)
-		}
-		slope, r2 := linearFit(ts, ys)
-		if slope <= 0 || r2 < 0.6 {
-			continue
-		}
-		left := float64(last.MemMax) - float64(last.MemCurrent)
-		if left <= 0 {
-			continue
-		}
-		// a nearly flat trend projects centuries ahead: do not overflow into a
-		// negative ("imminent") ETA
-		secs := math.Min(left/slope, 100*365*24*3600)
-		eta := time.Duration(secs) * time.Second
-		e := v.Entities[id]
-		ep := Endpoint{ID: id, Name: id}
-		if e != nil {
-			ep = e.Endpoint
-		}
-		out = append(out, OOMRisk{Endpoint: ep, Current: last.MemCurrent, Limit: last.MemMax, BytesPerSec: slope, ETA: eta, R2: r2})
+		out = append(out, best)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].ETA != out[j].ETA {
@@ -240,6 +301,49 @@ func OOMRisks(v *View) []OOMRisk {
 		return out[i].Endpoint.ID < out[j].Endpoint.ID
 	})
 	return out
+}
+
+// Name is the pod, with its container when that one is at risk.
+func (r OOMRisk) Name() string { return r.Endpoint.Display() + InContainer(r.Container) }
+
+// InContainer is " container <name>", or nothing without a name.
+func InContainer(name string) string {
+	if name == "" {
+		return ""
+	}
+	return " container " + name
+}
+
+// ContainerName names a container of an entity by its ID ("" for ""). One
+// that was replaced since is only known by the start of its ID.
+func (v *View) ContainerName(entity, id string) string {
+	if id == "" {
+		return ""
+	}
+	if uid, ok := strings.CutPrefix(entity, "pod:"); ok {
+		if p := v.Meta.Pod(uid); p != nil {
+			for _, c := range p.Containers {
+				if c.ID == id {
+					return c.Name
+				}
+			}
+		}
+	}
+	return id[:min(len(id), 12)]
+}
+
+// MemoryOf returns the memory level of an entity that is closest to its
+// limit and the name of the container it belongs to ("" for the pod).
+func (v *View) MemoryOf(e *EntityView) (model.MemoryLevel, string) {
+	l := e.Stats.Res.TightestMemory()
+	return l, v.ContainerName(e.ID, l.Container)
+}
+
+// ThrottlingOf returns the most throttled level of an entity and the name
+// of the container it belongs to ("" for the pod).
+func (v *View) ThrottlingOf(e *EntityView) (model.ThrottleLevel, string) {
+	t := e.Stats.Res.WorstThrottling()
+	return t, v.ContainerName(e.ID, t.Container)
 }
 
 // ---------------------------------------------------------------- policy denials
@@ -425,37 +529,12 @@ const minBalanceBytes = 1 << 20
 // Named targetPorts are resolved against the pod's containerPort names.
 func servicePorts(s *k8smeta.Service, p *k8smeta.Pod) map[uint16]bool {
 	ports := map[uint16]bool{}
-	var declared []uint16
-	for _, c := range p.Containers {
-		for _, n := range c.Ports {
-			if n > 0 && n <= 65535 {
-				declared = append(declared, uint16(n))
-			}
-		}
-	}
 	for _, sp := range s.Ports {
-		if sp.Port > 0 && sp.Port <= 65535 {
-			ports[uint16(sp.Port)] = true
-		}
-		if sp.TargetPort == "" {
-			if sp.Port > 0 && sp.Port <= 65535 {
-				ports[uint16(sp.Port)] = true
-			}
-			continue
-		}
-		if n, err := strconv.Atoi(sp.TargetPort); err == nil {
-			if n > 0 && n <= 65535 {
-				ports[uint16(n)] = true
-			}
-			continue
-		}
-		if n, ok := p.ContainerPort(sp.TargetPort); ok {
+		ports[uint16(sp.Port)] = true
+		if n, err := strconv.ParseUint(sp.TargetPort, 10, 16); err == nil {
+			ports[uint16(n)] = true
+		} else if n, ok := p.TargetPort(sp.TargetPort); ok {
 			ports[n] = true
-			continue
-		}
-		// Old saved metadata has no port names: one declared port is unambiguous.
-		if len(declared) == 1 {
-			ports[declared[0]] = true
 		}
 	}
 	return ports

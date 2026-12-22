@@ -202,6 +202,9 @@ func (h *HubSource) Snapshots(ctx context.Context, from, to time.Time, lite bool
 	if err := json.Unmarshal(b, &resp); err != nil {
 		return nil, []error{fmt.Errorf("capybara-hub: %w", err)}
 	}
+	for _, s := range resp.Snapshots {
+		s.Clean()
+	}
 	var errs []error
 	for _, e := range resp.Errors {
 		errs = append(errs, errors.New(e))
@@ -269,7 +272,9 @@ func (h *HubSource) Profile(ctx context.Context, node, entity string, seconds, h
 		return nil, err
 	}
 	var p model.Profile
-	return &p, json.Unmarshal(b, &p)
+	err = json.Unmarshal(b, &p)
+	p.Clean()
+	return &p, err
 }
 
 func (h *HubSource) Counters(ctx context.Context, node, entity string, seconds int) (*model.Counters, error) {

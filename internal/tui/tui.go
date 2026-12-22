@@ -632,11 +632,12 @@ func (m *model) buildTable() {
 				if r.MemCurrent > 0 {
 					mem = analysis.Bytes(float64(r.MemCurrent))
 				}
-				if r.MemMax > 0 {
-					memPct = analysis.Pct(float64(r.MemCurrent) / float64(r.MemMax))
+				// of the container closest to its own limit
+				if l := r.TightestMemory(); l.Limit > 0 {
+					memPct = analysis.Pct(l.Ratio())
 				}
-				if r.Periods > 0 {
-					thr = analysis.Pct(float64(r.Throttled) / float64(r.Periods))
+				if t := r.WorstThrottling(); t.Periods > 0 {
+					thr = analysis.Pct(t.Ratio())
 				}
 			}
 			oomIn := "-"
@@ -790,8 +791,8 @@ func sortPods(pods []*analysis.EntityView, by string, oom map[string]time.Durati
 			if eta, ok := oom[e.ID]; ok {
 				return 1e12 - eta.Seconds()
 			}
-			if s.Res != nil && s.Res.MemMax > 0 {
-				return float64(s.Res.MemCurrent) / float64(s.Res.MemMax)
+			if s.Res != nil {
+				return s.Res.TightestMemory().Ratio()
 			}
 		case "dns":
 			if s.DNS != nil {
@@ -1018,7 +1019,7 @@ func (m *model) renderText(b *textBuf) {
 		}
 		render.Section(b, st, "Cost per namespace")
 		render.CostByGroup(b, st, analysis.CostByGroup(cv, "", analysis.DefaultPricing, 0.09), "namespace", f)
-		render.Cost(b, st, cv, f)
+		render.Cost(b, st, cv, f, analysis.DefaultPricing)
 	case tabVoIP:
 		render.VoIP(b, st, v, f)
 	}
@@ -1172,7 +1173,7 @@ var glossaries = map[string]string{
 		"RETR/s = retransmitted segments (loss) · REFUSED = connects answered with a reset (nothing listens) · TIMEOUT = connects that got no answer · " +
 		"SEEN = the end that was observed: client, server or both · ⇄ = the two ends are in different zones",
 	tabPods: "CPU = cores used · CPU TREND = the last samples · RUNQ p99 = how long threads wait for a CPU at worst · WAIT CPU = share of the time " +
-		"the pod wanted a CPU and did not get one · MEM% = memory used of the limit · OOM IN = when memory reaches the limit at the current growth · " +
+		"the pod wanted a CPU and did not get one · MEM% = memory used of the limit (of the pod's fullest container) · OOM IN = when memory reaches the limit at the current growth · " +
 		"THROTTLE = share of scheduler periods cut short by the CPU limit · DNS err = failed lookups · 5xx = share of failed HTTP responses",
 }
 

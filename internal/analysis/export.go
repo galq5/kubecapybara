@@ -61,7 +61,11 @@ func DependencyMap(v *View, findings []Finding) ([]MapEdge, map[string]string) {
 		m.CrossZone = m.CrossZone || e.CrossZone
 	}
 	health := map[string]string{}
-	for _, f := range findings {
+	for i := range findings {
+		f := &findings[i]
+		if advice(f) {
+			continue // a recommendation: nothing is broken
+		}
 		for _, s := range f.Subjects {
 			wk := s
 			if e := v.Entities[s]; e != nil {
@@ -223,8 +227,8 @@ func CostByGroup(v *View, label string, price Pricing, egressPerGB float64) []Gr
 	}
 	for _, e := range v.PodEntities() {
 		g := groupOf(e.Endpoint)
-		if g == "" {
-			continue
+		if g == "" || (e.Pod != nil && e.Pod.Finished()) {
+			continue // a finished Job's pod reserves nothing any more
 		}
 		c := get(g)
 		c.Pods++

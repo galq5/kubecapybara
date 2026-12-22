@@ -221,6 +221,23 @@ type SLO struct {
 	Availability     float64 `json:"availability,omitempty"`     // % of requests without 5xx, e.g. 99.5
 }
 
+// about names what the objective is set on.
+func (s SLO) about() string {
+	if s.Workload != "" {
+		return s.Workload
+	}
+	return "svc/" + s.Service
+}
+
+func (s SLO) namespace() string {
+	of := s.Workload
+	if of == "" {
+		of = s.Service
+	}
+	ns, _, _ := strings.Cut(of, "/")
+	return ns
+}
+
 // SLOFile is the YAML format of --slo-file.
 type SLOFile struct {
 	SLOs []SLO `json:"slos"`
@@ -375,6 +392,7 @@ func SLOFindings(st []SLOStatus) []Finding {
 			continue
 		}
 		f := Finding{Severity: sev, Category: "slo", Rule: "slo-burn", Identity: s.Name + "|" + s.Workload + "|" + s.Service, Score: s.Burn(),
+			About: s.about(), AboutNS: s.namespace(),
 			Subjects: s.subjects, Title: fmt.Sprintf("SLO %s is burning its error budget %.1fx too fast", s.Name, s.Burn())}
 		if s.Availability > 0 {
 			f.Detail = append(f.Detail, fmt.Sprintf("availability %.2f%% (objective %.2f%%): burn %.1fx now, %.1fx over the baseline",

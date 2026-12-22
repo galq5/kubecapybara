@@ -22,6 +22,7 @@ import (
 
 	"github.com/galq5/kubecapybara/internal/analysis"
 	"github.com/galq5/kubecapybara/internal/client"
+	"github.com/galq5/kubecapybara/internal/k8smeta"
 )
 
 // GVR of the CapyFinding resource.
@@ -61,7 +62,12 @@ type Controller struct {
 	log      *slog.Logger
 	now      func() time.Time
 	instance string
+	lastMeta *k8smeta.Meta
 }
+
+// keepGone is how long deleted pods keep their name: agents report on them
+// until the end of the window.
+const keepGone = time.Hour
 
 // New creates a controller.
 func New(cfg Config, src client.Source, dyn dynamic.Interface, n Notifier, log *slog.Logger) *Controller {
@@ -147,14 +153,18 @@ func (c *Controller) runOnce(ctx context.Context, quiet bool) error {
 		}
 	}
 	if len(snaps) == 0 {
-		if !quiet && len(errs) > 0 {
+		if len(errs) > 0 {
 			return fmt.Errorf("no data from agents: %w", errors.Join(errs...))
 		}
-		return fmt.Errorf("no data from agents")
+		return errors.New("no data from agents")
 	}
 	meta, err := c.src.Meta(ctx)
 	if err != nil {
 		return err
+	}
+	if meta != nil {
+		meta.KeepGone(c.lastMeta, keepGone)
+		c.lastMeta = meta
 	}
 	v := analysis.Build(snaps, meta, c.cfg.Options)
 	var base *analysis.View
@@ -169,22 +179,23 @@ func (c *Controller) runOnce(ctx context.Context, quiet bool) error {
 			}
 		}
 	}
-	return c.reconcile(ctx, analysis.DoctorWith(v, base, c.cfg.SLOs), v, len(errs) == 0)
+	return c.reconcile(ctx, analysis.DoctorWith(v, base, c.cfg.SLOs), len(errs) == 0)
 }
 
 var nonName = regexp.MustCompile(`[^a-z0-9-]+`)
 
-// identity returns where a finding lives and its stable name: one object
-// per rule and subject (the workload of its first subject, or the cluster).
-func (c *Controller) identity(f analysis.Finding, v *analysis.View) (ns, name, subject string) {
+// identity returns where a finding lives and its stable name. A finding
+// about one workload or node has an object of its own, in the workload's
+// namespace. One that lists everything affected at the moment is a single
+// object in the controller's namespace: its evidence spans namespaces, and
+// naming it after whichever workload comes first would make a new object,
+// and a new alert, each time the order changes.
+func (c *Controller) identity(f analysis.Finding) (ns, name, subject string) {
 	ns, subject = c.cfg.Namespace, "cluster"
-	if len(f.Subjects) > 0 {
-		subject = f.Subjects[0]
-		if e := v.Entities[f.Subjects[0]]; e != nil {
-			subject = e.Endpoint.WorkloadKey()
-			if e.Endpoint.Namespace != "" {
-				ns = e.Endpoint.Namespace
-			}
+	if f.About != "" {
+		subject = f.About
+		if f.AboutNS != "" {
+			ns = f.AboutNS
 		}
 	}
 	h := fnv.New32a()
@@ -219,12 +230,12 @@ func (c *Controller) spec(f analysis.Finding, subject string) map[string]any {
 
 // Reconcile creates/updates objects for current findings and resolves or
 // deletes the ones that went away.
-func (c *Controller) Reconcile(ctx context.Context, findings []analysis.Finding, v *analysis.View) error {
-	return c.reconcile(ctx, findings, v, true)
+func (c *Controller) Reconcile(ctx context.Context, findings []analysis.Finding) error {
+	return c.reconcile(ctx, findings, true)
 }
 
 // Incomplete telemetry may create findings, but cannot establish recovery.
-func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding, v *analysis.View, complete bool) error {
+func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding, complete bool) error {
 	now := c.now().UTC()
 	ts := now.Format(time.RFC3339)
 	seen := map[string]bool{}
@@ -232,7 +243,7 @@ func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding,
 		if f.Severity < c.cfg.MinSeverity || f.Rule == "" {
 			continue
 		}
-		ns, name, subject := c.identity(f, v)
+		ns, name, subject := c.identity(f)
 		if seen[ns+"/"+name] {
 			continue // several findings of one rule for the same subject: keep the first (highest ranked)
 		}

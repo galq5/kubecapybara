@@ -57,12 +57,20 @@ func NodeReports(v *View) []NodeReport {
 			}
 		}
 	}
+	// What an entity moved through its own sockets. Not the sum of its
+	// edges: a call through a Service is two of them, client → Service and
+	// client → backend.
 	netBytes := map[string]uint64{}
-	for _, e := range v.Edges {
-		bytes := e.Stats.BytesTx + e.Stats.BytesRx
-		netBytes[e.Client.ID] += bytes
-		if e.Server.ID != e.Client.ID {
-			netBytes[e.Server.ID] += bytes
+	for _, s := range v.Snaps {
+		for _, p := range s.Pairs {
+			if isLoopback(p.Client) || isLoopback(p.Server) {
+				continue
+			}
+			local := p.Client
+			if p.Side == "server" {
+				local = p.Server
+			}
+			netBytes[v.ownerEndpoint(v.entityKeyNode(p.Owner, s.Node), local).ID] += p.BytesTx + p.BytesRx
 		}
 	}
 	for _, s := range v.Snaps {

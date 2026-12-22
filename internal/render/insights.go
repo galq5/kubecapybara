@@ -143,7 +143,7 @@ func OOMRisks(w io.Writer, st Style, v *analysis.View) {
 		} else if r.ETA < time.Hour {
 			eta = st.Warn(eta)
 		}
-		t.AddRow(r.Endpoint.Display(), analysis.Bytes(float64(r.Current)), analysis.Bytes(float64(r.Limit)),
+		t.AddRow(r.Name(), analysis.Bytes(float64(r.Current)), analysis.Bytes(float64(r.Limit)),
 			analysis.Bytes(r.BytesPerSec*60)+"/min", eta, fmt.Sprintf("R²=%.2f", r.R2))
 	}
 	t.Render(w, st)

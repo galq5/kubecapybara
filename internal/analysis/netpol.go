@@ -55,9 +55,25 @@ type peerKey struct {
 	prot string
 }
 
+type allowedPeer struct {
+	peer networkingv1.NetworkPolicyPeer
+	port intstr.IntOrString
+}
+
 // SuggestNetworkPolicy generates a NetworkPolicy allowing exactly the
-// traffic observed for a workload (e.g. "Deployment/payments") in ns.
+// traffic observed for a workload (e.g. "Deployment/payments") in ns. It
+// fails when it knows of traffic the policy would block.
 func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
+	return suggestNetworkPolicy(v, ns, workload, false)
+}
+
+// SuggestPartialNetworkPolicy is SuggestNetworkPolicy, but lists the
+// traffic it knows the policy would block in its header instead of failing.
+func SuggestPartialNetworkPolicy(v *View, ns, workload string) (string, error) {
+	return suggestNetworkPolicy(v, ns, workload, true)
+}
+
+func suggestNetworkPolicy(v *View, ns, workload string, partial bool) (string, error) {
 	var pods []*k8smeta.Pod
 	ids := map[string]bool{}
 	for _, p := range v.Meta.Pods {
@@ -128,47 +144,56 @@ func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
 		}
 		return peers, allowed
 	}
-	// peersFor returns the peers that allow traffic with ep on port (for a
-	// Service: its backends on the target port, as policies see the
-	// connection after the Service address is translated).
-	peersFor := func(ep Endpoint, port uint16) ([]networkingv1.NetworkPolicyPeer, intstr.IntOrString, bool) {
+	on := func(port intstr.IntOrString, peers ...networkingv1.NetworkPolicyPeer) []allowedPeer {
+		out := make([]allowedPeer, len(peers))
+		for i, p := range peers {
+			out[i] = allowedPeer{p, port}
+		}
+		return out
+	}
+	// peersFor returns what allows traffic with ep on port (for a Service:
+	// its backends on the target port, as policies see the connection after
+	// the Service address is translated).
+	peersFor := func(ep Endpoint, port uint16) []allowedPeer {
+		number := intstr.FromInt32(int32(port))
 		switch ep.Kind {
 		case KindPod:
 			p := v.Meta.Pods[strings.TrimPrefix(ep.ID, "pod:")]
 			if p == nil {
-				return nil, intstr.IntOrString{}, false
+				notes = append(notes, fmt.Sprintf("%s on port %d is not covered: that pod no longer exists", ep.Display(), port))
+				return nil
 			}
 			if p.HostNetwork {
 				peers, allowed := hostPeers(p, ep.IP)
 				if len(peers) == 0 {
 					uncovered = append(uncovered, fmt.Sprintf("pod/%s/%s (hostNetwork, no node address)", p.Namespace, p.Name))
-					return nil, intstr.IntOrString{}, false
+					return nil
 				}
 				notes = append(notes, fmt.Sprintf("pod/%s/%s is hostNetwork: traffic uses %s, not a podSelector",
 					p.Namespace, p.Name, strings.Join(allowed, ", ")))
-				return peers, intstr.FromInt32(int32(port)), true
+				return on(number, peers...)
 			}
 			selector := stableLabels(v.Meta, p)
 			if len(selector) == 0 {
 				unsafePeer = p.Namespace + "/" + p.Name
-				return nil, intstr.IntOrString{}, false
+				return nil
 			}
 			for _, other := range v.Meta.Pods {
 				if other.Namespace == p.Namespace && other.Workload != p.Workload && k8smeta.Matches(selector, other.Labels) {
 					unsafePeer = p.Namespace + "/" + p.Name
-					return nil, intstr.IntOrString{}, false
+					return nil
 				}
 			}
-			return []networkingv1.NetworkPolicyPeer{{
+			return on(number, networkingv1.NetworkPolicyPeer{
 				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": p.Namespace}},
 				PodSelector:       &metav1.LabelSelector{MatchLabels: selector},
-			}}, intstr.FromInt32(int32(port)), true
+			})
 		case KindService:
 			s := v.Meta.Service(ep.Namespace, ep.Name)
 			if s == nil {
-				return nil, intstr.IntOrString{}, false
+				return nil
 			}
-			target := intstr.FromInt32(int32(port))
+			target := number
 			for _, sp := range s.Ports {
 				if sp.Port == int32(port) {
 					if n, err := strconv.Atoi(sp.TargetPort); err == nil {
@@ -183,57 +208,69 @@ func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
 				// the API servers; others are maintained by hand
 				var peers []networkingv1.NetworkPolicyPeer
 				if s.Namespace == "default" && s.Name == "kubernetes" && target.Type == intstr.Int {
-					for _, ip := range v.Meta.APIServerIPs {
-						if p, ok := ipPeer(ip); ok {
-							peers = append(peers, p)
-						}
-					}
+					peers = ipPeers(v.Meta.APIServerIPs...)
 				}
 				if len(peers) == 0 {
 					uncovered = append(uncovered, fmt.Sprintf("svc/%s/%s:%d (a Service without a selector: allow its endpoint addresses)", s.Namespace, s.Name, port))
-					return nil, intstr.IntOrString{}, false
+					return nil
 				}
 				notes = append(notes, fmt.Sprintf("svc/%s/%s = the API server endpoints %s", s.Namespace, s.Name, strings.Join(v.Meta.APIServerIPs, ", ")))
-				return peers, target, true
+				return on(target, peers...)
 			}
-			var peers []networkingv1.NetworkPolicyPeer
+			var out []allowedPeer
+			var problems []string
 			normal, host := false, false
 			for _, p := range v.Meta.PodsOfService(s) {
 				if !p.HostNetwork {
 					normal = true
 					continue
 				}
+				if p.Phase == "Pending" || p.Deleting || p.Finished() {
+					continue // serves nothing (yet)
+				}
 				host = true
 				hp, allowed := hostPeers(p, "")
 				if len(hp) == 0 {
-					uncovered = append(uncovered, fmt.Sprintf("svc/%s/%s: hostNetwork backend pod/%s has no node address", s.Namespace, s.Name, p.Name))
-					return nil, intstr.IntOrString{}, false
+					problems = append(problems, fmt.Sprintf("svc/%s/%s: hostNetwork backend pod/%s has no node address", s.Namespace, s.Name, p.Name))
+					continue
 				}
-				peers = append(peers, hp...)
+				// a port name is looked up in the pods a rule selects: an
+				// address block selects none
+				pt := target
+				if pt.Type == intstr.String {
+					n, ok := p.TargetPort(pt.StrVal)
+					if !ok {
+						problems = append(problems, fmt.Sprintf("svc/%s/%s: port %q of hostNetwork backend pod/%s is unknown", s.Namespace, s.Name, pt.StrVal, p.Name))
+						continue
+					}
+					pt = intstr.FromInt32(int32(n))
+				}
+				out = append(out, on(pt, hp...)...)
 				notes = append(notes, fmt.Sprintf("svc/%s/%s selects hostNetwork pod/%s: traffic uses %s",
 					s.Namespace, s.Name, p.Name, strings.Join(allowed, ", ")))
 			}
+			uncovered = append(uncovered, problems...)
 			if normal || !host {
-				peers = append(peers, networkingv1.NetworkPolicyPeer{
+				out = append(out, on(target, networkingv1.NetworkPolicyPeer{
 					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": s.Namespace}},
 					PodSelector:       &metav1.LabelSelector{MatchLabels: s.Selector},
-				})
+				})...)
 			}
-			return peers, target, true
+			return out
 		case KindExternal, KindNode, KindUnknown, KindHost:
 			p, ok := ipPeer(ep.IP)
 			if !ok {
 				if ep.Kind == KindHost {
 					uncovered = append(uncovered, fmt.Sprintf("%s:%d (a host process at an unknown address)", ep.Display(), port))
 				}
-				return nil, intstr.IntOrString{}, false
+				return nil
 			}
 			if ep.DNSName != "" {
 				notes = append(notes, fmt.Sprintf("%s = %s (IPs behind DNS names change; consider an egress gateway or FQDN policies)", ep.IP, ep.DNSName))
 			}
-			return []networkingv1.NetworkPolicyPeer{p}, intstr.FromInt32(int32(port)), true
+			return on(number, p)
 		}
-		return nil, intstr.IntOrString{}, false
+		return nil
 	}
 	keyOf := func(p networkingv1.NetworkPolicyPeer, port intstr.IntOrString) peerKey {
 		b, _ := yaml.Marshal(p)
@@ -259,27 +296,39 @@ func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
 			if e.Client.Kind == KindHost && e.Client.Node != "" && e.Client.Node == serverNode {
 				continue // the node's own kubelet probes / host traffic is always allowed
 			}
-			peers, port, _ := peersFor(e.Client, e.Port)
-			for _, peer := range peers {
-				ingress[keyOf(peer, port)] = peer
+			for _, x := range peersFor(e.Client, e.Port) {
+				ingress[keyOf(x.peer, x.port)] = x.peer
 			}
 		}
 		if ids[e.Client.ID] {
 			if e.Server.Kind == KindLocal || isLoopback(e.Server.IP) {
 				continue // loopback never leaves the network namespace
 			}
-			peers, port, _ := peersFor(e.Server, e.Port)
-			for _, peer := range peers {
-				egress[keyOf(peer, port)] = peer
+			for _, x := range peersFor(e.Server, e.Port) {
+				egress[keyOf(x.peer, x.port)] = x.peer
 			}
 		}
 	}
 	if unsafePeer != "" {
 		return "", fmt.Errorf("no unique workload selector for observed peer %s", unsafePeer)
 	}
-	if len(uncovered) > 0 {
-		sort.Strings(uncovered)
-		return "", fmt.Errorf("observed traffic a NetworkPolicy generated from it could not allow, so it would be blocked: %s", strings.Join(uniq(uncovered), "; "))
+	// every connection of a pod is seen on its own node: without that
+	// node's agent all of them are missing
+	for _, p := range pods {
+		if p.Node != "" && len(v.Nodes) > 0 && v.Nodes[p.Node] == nil && !p.Finished() {
+			uncovered = append(uncovered, fmt.Sprintf("everything of pod/%s (no data from the agent on node %s)", p.Name, p.Node))
+		}
+		if e := v.Entities["pod:"+p.UID]; e != nil {
+			sip := e.Stats.SIP != nil && len(e.Stats.SIP.Methods) > 0
+			if rtp := e.Stats.RTP; sip || (rtp != nil && rtp.PacketsIn+rtp.PacketsOut > 0) {
+				uncovered = append(uncovered, fmt.Sprintf("the SIP/RTP traffic of pod/%s (allow its UDP ports by hand)", p.Name))
+			}
+		}
+	}
+	sort.Strings(uncovered)
+	uncovered = uniq(uncovered)
+	if len(uncovered) > 0 && !partial {
+		return "", fmt.Errorf("a NetworkPolicy generated from the observed traffic would block: %s", strings.Join(uncovered, "; "))
 	}
 	for id := range ids {
 		if e := v.Entities[id]; e != nil && e.Stats.DNS != nil && e.Stats.DNS.Queries > 0 {
@@ -316,6 +365,10 @@ func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
 	fmt.Fprintf(&b, "# NetworkPolicy generated by kubecapybara from traffic observed between %s and %s.\n",
 		v.From.Format("2006-01-02 15:04"), v.To.Format("15:04 MST"))
 	b.WriteString("# Review before applying: traffic that did not happen in this window will be denied.\n")
+	b.WriteString("# Only TCP and cluster DNS are observed: add rules for any other UDP traffic (QUIC, syslog, statsd...).\n")
+	for _, u := range uncovered {
+		b.WriteString("# WOULD BE BLOCKED: " + u + "\n")
+	}
 	sort.Strings(notes)
 	for _, n := range uniq(notes) {
 		b.WriteString("#   " + n + "\n")

@@ -20,7 +20,7 @@ func TestDistinctSLOFindings(t *testing.T) {
 		{SLO: analysis.SLO{Name: "payments", Workload: "shop/Deployment/payments"}, Requests: 100, AvailBurn: 20},
 	})
 	for i := 0; i < 2; i++ {
-		if err := c.Reconcile(context.Background(), fs, testView()); err != nil {
+		if err := c.Reconcile(context.Background(), fs); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -47,8 +47,8 @@ func (s partialSource) Snapshots(_ context.Context, from, to time.Time, _ bool) 
 func (partialSource) Meta(context.Context) (*k8smeta.Meta, error) { return nil, nil }
 func TestPartialFailurePreservesFindings(t *testing.T) {
 	c, _, cp, now := newTest(t)
-	f := analysis.Finding{Rule: "cpu-throttling", Severity: analysis.SevCrit, Title: "bad", Subjects: []string{"pod:uid-1"}}
-	if err := c.Reconcile(context.Background(), []analysis.Finding{f}, testView()); err != nil {
+	f := analysis.Finding{Rule: "cpu-throttling", Severity: analysis.SevCrit, Title: "bad", Subjects: []string{"pod:uid-1"}, About: "shop/api", AboutNS: "shop"}
+	if err := c.Reconcile(context.Background(), []analysis.Finding{f}); err != nil {
 		t.Fatal(err)
 	}
 	*now = now.Add(11 * time.Minute)
@@ -81,18 +81,18 @@ func TestControllerFindingOwnership(t *testing.T) {
 	second.now = first.now
 	ctx := context.Background()
 	f := analysis.Finding{Rule: "test", Severity: analysis.SevCrit}
-	if err := first.Reconcile(ctx, []analysis.Finding{f}, testView()); err != nil {
+	if err := first.Reconcile(ctx, []analysis.Finding{f}); err != nil {
 		t.Fatal(err)
 	}
 	*now = now.Add(11 * time.Minute)
-	if err := second.Reconcile(ctx, nil, testView()); err != nil {
+	if err := second.Reconcile(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	state, _, _ := unstructured.NestedString(list(t, first)[0].Object, "status", "state")
 	if state != stateActive {
 		t.Fatalf("second controller changed first controller's finding to %s", state)
 	}
-	if err := second.Reconcile(ctx, []analysis.Finding{f}, testView()); err != nil {
+	if err := second.Reconcile(ctx, []analysis.Finding{f}); err != nil {
 		t.Fatal(err)
 	}
 	if count := len(list(t, first)); count != 2 {
@@ -102,17 +102,17 @@ func TestControllerFindingOwnership(t *testing.T) {
 
 func TestPartialFailureStillDeletesExpiredFindings(t *testing.T) {
 	c, _, _, now := newTest(t)
-	f := analysis.Finding{Rule: "cpu-throttling", Severity: analysis.SevCrit, Title: "bad", Subjects: []string{"pod:uid-1"}}
+	f := analysis.Finding{Rule: "cpu-throttling", Severity: analysis.SevCrit, Title: "bad", Subjects: []string{"pod:uid-1"}, About: "shop/api", AboutNS: "shop"}
 	ctx := context.Background()
-	if err := c.Reconcile(ctx, []analysis.Finding{f}, testView()); err != nil {
+	if err := c.Reconcile(ctx, []analysis.Finding{f}); err != nil {
 		t.Fatal(err)
 	}
 	*now = now.Add(c.cfg.ResolveAfter + time.Minute)
-	if err := c.Reconcile(ctx, nil, testView()); err != nil {
+	if err := c.Reconcile(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	*now = now.Add(c.cfg.KeepResolved + time.Minute)
-	if err := c.reconcile(ctx, nil, testView(), false); err != nil {
+	if err := c.reconcile(ctx, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(list(t, c)); n != 0 {

@@ -285,15 +285,6 @@ func (h *Hub) Snapshots(ctx context.Context, from, to time.Time, lite bool) ([]*
 		ttl = time.Minute
 	}
 	h.cacheMu.Lock()
-	for k, e := range h.cache { // expire
-		select {
-		case <-e.done:
-			if time.Since(e.at) > 2*time.Minute {
-				delete(h.cache, k)
-			}
-		default:
-		}
-	}
 	e, ok := h.cache[key]
 	if ok {
 		select {
@@ -309,7 +300,18 @@ func (h *Hub) Snapshots(ctx context.Context, from, to time.Time, lite bool) ([]*
 	} else {
 		e = &entry{done: make(chan struct{})}
 		h.cache[key] = e
-		go h.fanout(e, from, to, lite)
+		go func() {
+			h.fanout(e, from, to, lite)
+			// Ranges move on with the clock: past its TTL a result is never
+			// asked for again, and at 1000 nodes each one is large.
+			time.AfterFunc(ttl, func() {
+				h.cacheMu.Lock()
+				defer h.cacheMu.Unlock()
+				if h.cache[key] == e {
+					delete(h.cache, key)
+				}
+			})
+		}()
 	}
 	h.cacheMu.Unlock()
 	select {

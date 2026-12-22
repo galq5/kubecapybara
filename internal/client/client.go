@@ -168,6 +168,7 @@ func (k *KubeSource) Snapshots(ctx context.Context, from, to time.Time, lite boo
 			if snap.Node == "" {
 				snap.Node = p.Spec.NodeName
 			}
+			snap.Clean()
 			out = append(out, &snap)
 		}(p)
 	}
@@ -196,6 +197,7 @@ func (k *KubeSource) Profile(ctx context.Context, node, entity string, seconds, 
 		if err := json.Unmarshal(raw, &prof); err != nil {
 			return nil, err
 		}
+		prof.Clean()
 		return &prof, nil
 	}
 	return nil, fmt.Errorf("no agent running on node %s", node)
@@ -324,6 +326,7 @@ func (d *DirectSource) Snapshots(ctx context.Context, from, to time.Time, lite b
 				errs = append(errs, fmt.Errorf("agent %s: %w", base, err))
 				return
 			}
+			snap.Clean()
 			out = append(out, &snap)
 		}(base)
 	}
@@ -354,7 +357,9 @@ func (d *DirectSource) Profile(ctx context.Context, node, entity string, seconds
 			return nil, err
 		}
 		var prof model.Profile
-		return &prof, json.Unmarshal(raw, &prof)
+		err = json.Unmarshal(raw, &prof)
+		prof.Clean()
+		return &prof, err
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no agent for node %s", node)
@@ -432,6 +437,11 @@ func NewFileSource(path string) (*FileSource, error) {
 	}
 	if bundle.Meta != nil {
 		bundle.Meta.Index()
+	}
+	for _, s := range append(append([]*model.Snapshot{}, bundle.Snapshots...), bundle.Baseline...) {
+		if s != nil {
+			s.Clean()
+		}
 	}
 	return &FileSource{Path: path, bundle: &bundle}, nil
 }

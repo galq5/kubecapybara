@@ -346,6 +346,13 @@ func (o *options) load(ctx context.Context, withBase bool) (*tui.Result, error) 
 	if err != nil {
 		res.Warnings = append(res.Warnings, "kubernetes metadata unavailable: "+err.Error())
 	}
+	if o.namespace != "" && meta == nil {
+		why := err
+		if why == nil {
+			why = errors.New("no usable kubeconfig, --no-k8s, or a bundle saved without it")
+		}
+		return nil, fmt.Errorf("-n %s needs Kubernetes metadata to tell which pods are in the namespace: %w", o.namespace, why)
+	}
 	snaps = hub.Apply(snaps, meta, hub.Scope{Namespace: o.namespace})
 	res.View = analysis.Build(snaps, meta, o.aopts())
 	if withBase && o.baseline > 0 {

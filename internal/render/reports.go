@@ -221,8 +221,8 @@ func Pods(w io.Writer, st Style, v *analysis.View, f Filter) {
 		mem, thr := "-", "-"
 		if r := s.Res; r != nil && (r.MemCurrent > 0 || r.MemMax > 0) {
 			mem = analysis.Bytes(float64(r.MemCurrent))
-			if r.MemMax > 0 {
-				pct := float64(r.MemCurrent) / float64(r.MemMax)
+			if l := r.TightestMemory(); l.Limit > 0 {
+				pct := l.Ratio()
 				mem += " " + analysis.Pct(pct)
 				if pct > 0.9 {
 					mem = st.Warn(mem)
@@ -230,9 +230,9 @@ func Pods(w io.Writer, st Style, v *analysis.View, f Filter) {
 			}
 		}
 		if r := s.Res; r != nil {
-			if r.Periods > 0 {
-				thr = analysis.Pct(float64(r.Throttled) / float64(r.Periods))
-				if float64(r.Throttled)/float64(r.Periods) > 0.25 {
+			if t := r.WorstThrottling(); t.Periods > 0 {
+				thr = analysis.Pct(t.Ratio())
+				if t.Ratio() > 0.25 {
 					thr = st.Warn(thr)
 				}
 			}
@@ -366,6 +366,7 @@ func Pod(w io.Writer, st Style, v *analysis.View, id string) {
 		if r.Periods > 0 {
 			fmt.Fprintf(w, "  CPU limit %dm  throttled %s of periods (%s)\n", r.CPUQuotaMilli, analysis.Pct(float64(r.Throttled)/float64(r.Periods)), analysis.Dur(float64(r.ThrottledUs)))
 		}
+		containerLimits(w, v, e)
 		fmt.Fprintf(w, "  pressure (avg10): cpu %.1f%%  memory %.1f%%  io %.1f%%\n", r.PSICPU, r.PSIMem, r.PSIIO)
 	}
 	if cpu, mem := SeriesSparks(v, id, 40); cpu != "" {
@@ -376,7 +377,7 @@ func Pod(w io.Writer, st Style, v *analysis.View, id string) {
 	}
 	for _, r := range analysis.OOMRisks(v) {
 		if r.Endpoint.ID == id {
-			fmt.Fprintf(w, "  %s\n", st.Crit(fmt.Sprintf("memory grows %s/min: limit reached in ~%s", analysis.Bytes(r.BytesPerSec*60), r.ETA.Round(time.Minute))))
+			fmt.Fprintf(w, "  %s\n", st.Crit(fmt.Sprintf("memory%s grows %s/min: limit reached in ~%s", analysis.InContainer(r.Container), analysis.Bytes(r.BytesPerSec*60), r.ETA.Round(time.Minute))))
 		}
 	}
 	if p := e.Pod; p != nil {
@@ -448,6 +449,36 @@ func Pod(w io.Writer, st Style, v *analysis.View, id string) {
 		for _, ev := range lastEvents(evs, 15) {
 			fmt.Fprintln(w, Wrap(st, fmt.Sprintf("  %s %s %s", ev.Time.Format("15:04:05"), evSev(st, ev.Severity), ev.Message), 13))
 		}
+	}
+}
+
+// containerLimits prints the running containers of a pod against their own
+// limits, which are what the kernel enforces.
+func containerLimits(w io.Writer, v *analysis.View, e *analysis.EntityView) {
+	type row struct {
+		name string
+		c    *model.ContainerRes
+	}
+	var rows []row
+	for id, c := range e.Stats.Res.Containers {
+		if c.SampledAt.Equal(e.Stats.Res.SampledAt) {
+			rows = append(rows, row{v.ContainerName(e.ID, id), c})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].name < rows[j].name })
+	for _, r := range rows {
+		line := fmt.Sprintf("  container %-20s", r.name)
+		if r.c.MemMax > 0 {
+			line += fmt.Sprintf("  memory %s / %s (%s)", analysis.Bytes(float64(r.c.MemCurrent)), analysis.Bytes(float64(r.c.MemMax)),
+				analysis.Pct(float64(r.c.MemCurrent)/float64(r.c.MemMax)))
+		}
+		if r.c.CPUQuotaMilli > 0 {
+			line += fmt.Sprintf("  CPU limit %dm", r.c.CPUQuotaMilli)
+			if r.c.Periods > 0 {
+				line += fmt.Sprintf(" throttled %s of periods", analysis.Pct(float64(r.c.Throttled)/float64(r.c.Periods)))
+			}
+		}
+		fmt.Fprintln(w, line)
 	}
 }
 
@@ -861,10 +892,10 @@ func Security(w io.Writer, st Style, v *analysis.View, f Filter) {
 	Events(w, st, v, f, map[string]bool{model.EvExec: true}, 30)
 }
 
-// Cost prints the cross-zone cost report.
-func Cost(w io.Writer, st Style, v *analysis.View, f Filter) {
+// Cost prints rightsizing at the given prices and the cross-zone traffic.
+func Cost(w io.Writer, st Style, v *analysis.View, f Filter, price analysis.Pricing) {
 	Section(w, st, "Rightsizing")
-	Rightsize(w, st, v, f, analysis.DefaultPricing)
+	Rightsize(w, st, v, f, price)
 	Section(w, st, "Cross-zone traffic")
 	costs := analysis.CrossZoneCosts(v)
 	if len(costs) == 0 {
@@ -998,12 +1029,13 @@ func Crashes(w io.Writer, st Style, v *analysis.View, id string) {
 			fmt.Fprintln(w, st.Title("resources before the crash"))
 			for _, s := range c.Series[max(0, len(c.Series)-12):] {
 				lim := ""
-				if s.MemMax > 0 {
-					lim = " / " + analysis.Bytes(float64(s.MemMax)) + " " + Bar(float64(s.MemCurrent)/float64(s.MemMax), 20)
+				used, limit := s.Memory()
+				if limit > 0 {
+					lim = " / " + analysis.Bytes(float64(limit)) + " " + Bar(float64(used)/float64(limit), 20)
 				}
 				mem := "-"
-				if s.MemCurrent > 0 {
-					mem = analysis.Bytes(float64(s.MemCurrent))
+				if used > 0 {
+					mem = analysis.Bytes(float64(used))
 				}
 				fmt.Fprintf(w, "  %s  mem %s%s  cpu %.0fm  throttled %.0f%%\n", s.Time.Format("15:04:05"), mem, lim, s.CPUMilli, s.ThrottledPct)
 			}

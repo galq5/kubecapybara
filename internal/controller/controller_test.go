@@ -59,12 +59,6 @@ func newTest(t *testing.T) (*Controller, *dynfake.FakeDynamicClient, *capture, *
 	return c, dyn, cp, &now
 }
 
-func testView() *analysis.View {
-	return &analysis.View{Entities: map[string]*analysis.EntityView{
-		"pod:uid-1": {ID: "pod:uid-1", Endpoint: analysis.Endpoint{Kind: analysis.KindPod, Namespace: "shop", Name: "api-7d9-x", Workload: "api"}},
-	}}
-}
-
 func list(t *testing.T, c *Controller) []unstructured.Unstructured {
 	t.Helper()
 	l, err := c.dyn.Resource(GVR).Namespace(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
@@ -77,13 +71,12 @@ func list(t *testing.T, c *Controller) []unstructured.Unstructured {
 func TestReconcileLifecycle(t *testing.T) {
 	c, _, cp, now := newTest(t)
 	ctx := context.Background()
-	v := testView()
 	f := analysis.Finding{Rule: "cpu-throttling", Severity: analysis.SevCrit, Category: "cpu", Title: "api is throttled",
-		Detail: []string{"62% of periods throttled"}, Subjects: []string{"pod:uid-1"}}
+		Detail: []string{"62% of periods throttled"}, Subjects: []string{"pod:uid-1"}, About: "shop/api", AboutNS: "shop"}
 	info := analysis.Finding{Rule: "info-rule", Severity: analysis.SevInfo, Title: "ignored"}
 
 	// 1. new finding: created in the pod's namespace, notified once.
-	if err := c.Reconcile(ctx, []analysis.Finding{f, f, info}, v); err != nil {
+	if err := c.Reconcile(ctx, []analysis.Finding{f, f, info}); err != nil {
 		t.Fatal(err)
 	}
 	items := list(t, c)
@@ -107,7 +100,7 @@ func TestReconcileLifecycle(t *testing.T) {
 
 	// 2. seen again: occurrences increase, no new notification.
 	*now = now.Add(time.Minute)
-	if err := c.Reconcile(ctx, []analysis.Finding{f}, v); err != nil {
+	if err := c.Reconcile(ctx, []analysis.Finding{f}); err != nil {
 		t.Fatal(err)
 	}
 	obj = list(t, c)[0]
@@ -120,14 +113,14 @@ func TestReconcileLifecycle(t *testing.T) {
 
 	// 3. gone but within ResolveAfter: stays active.
 	*now = now.Add(5 * time.Minute)
-	_ = c.Reconcile(ctx, nil, v)
+	_ = c.Reconcile(ctx, nil)
 	if st, _, _ := unstructured.NestedString(list(t, c)[0].Object, "status", "state"); st != stateActive {
 		t.Fatalf("state %s", st)
 	}
 
 	// 4. gone for longer than ResolveAfter: resolved and notified.
 	*now = now.Add(6 * time.Minute)
-	_ = c.Reconcile(ctx, nil, v)
+	_ = c.Reconcile(ctx, nil)
 	obj = list(t, c)[0]
 	if st, _, _ := unstructured.NestedString(obj.Object, "status", "state"); st != stateResolved {
 		t.Fatalf("state %s", st)
@@ -141,7 +134,7 @@ func TestReconcileLifecycle(t *testing.T) {
 
 	// 5. fires again: reactivated and notified.
 	*now = now.Add(time.Minute)
-	_ = c.Reconcile(ctx, []analysis.Finding{f}, v)
+	_ = c.Reconcile(ctx, []analysis.Finding{f})
 	obj = list(t, c)[0]
 	if st, _, _ := unstructured.NestedString(obj.Object, "status", "state"); st != stateActive {
 		t.Fatalf("state %s", st)
@@ -155,9 +148,9 @@ func TestReconcileLifecycle(t *testing.T) {
 
 	// 6. resolve, then delete after KeepResolved.
 	*now = now.Add(11 * time.Minute)
-	_ = c.Reconcile(ctx, nil, v)
+	_ = c.Reconcile(ctx, nil)
 	*now = now.Add(61 * time.Minute)
-	_ = c.Reconcile(ctx, nil, v)
+	_ = c.Reconcile(ctx, nil)
 	if n := len(list(t, c)); n != 0 {
 		t.Fatalf("want deletion, %d objects left", n)
 	}
@@ -166,7 +159,7 @@ func TestReconcileLifecycle(t *testing.T) {
 func TestClusterFindingNamespace(t *testing.T) {
 	c, _, _, _ := newTest(t)
 	f := analysis.Finding{Rule: "Node/Network Drops!!", Severity: analysis.SevWarn, Title: "drops"}
-	if err := c.Reconcile(context.Background(), []analysis.Finding{f}, testView()); err != nil {
+	if err := c.Reconcile(context.Background(), []analysis.Finding{f}); err != nil {
 		t.Fatal(err)
 	}
 	items := list(t, c)
@@ -177,7 +170,7 @@ func TestClusterFindingNamespace(t *testing.T) {
 
 func TestIdentityLongRule(t *testing.T) {
 	c, _, _, _ := newTest(t)
-	_, name, _ := c.identity(analysis.Finding{Rule: strings.Repeat("a", 39) + "-bbbb"}, testView())
+	_, name, _ := c.identity(analysis.Finding{Rule: strings.Repeat("a", 39) + "-bbbb"})
 	if strings.Contains(name, "--") || len(name) > 63 {
 		t.Fatalf("bad name %q", name)
 	}

@@ -187,8 +187,9 @@ func (v *View) groupMetrics(pods []*k8smeta.Pod) RolloutMetrics {
 		}
 		if r := s.Res; r != nil {
 			m.MemBytes += r.MemCurrent
-			m.Throttled += r.Throttled
-			m.Periods += r.Periods
+			t := r.WorstThrottling()
+			m.Throttled += t.Throttled
+			m.Periods += t.Periods
 		}
 	}
 	for _, c := range v.Crashes {

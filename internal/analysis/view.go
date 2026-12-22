@@ -215,11 +215,13 @@ func Build(snaps []*model.Snapshot, meta *k8smeta.Meta, opts Options) *View {
 		v.Nodes[s.Node] = &NodeView{Name: s.Node, Zone: meta.ZoneOf(s.Node), Stats: s.NodeStats, Collectors: s.Collectors, Version: s.Version}
 	}
 
-	// listeners first: they resolve localhost connections
+	// listeners first: they resolve connections to localhost or a node address
 	listeners := map[string]string{} // node|port -> entity
 	for _, s := range snaps {
 		for _, l := range s.Listens {
-			listeners[s.Node+"|"+itoa(int(l.Port))] = l.Entity
+			if v.listensOnHost(l.Entity) {
+				listeners[s.Node+"|"+itoa(int(l.Port))] = l.Entity
+			}
 			v.Listens = append(v.Listens, ListenView{Listen: l, Node: s.Node, Endpoint: v.EntityEndpoint(l.Entity, s.Node)})
 		}
 	}
@@ -262,56 +264,21 @@ func Build(snaps []*model.Snapshot, meta *k8smeta.Meta, opts Options) *View {
 	sort.Slice(v.Crashes, func(i, j int) bool { return v.Crashes[i].Time.After(v.Crashes[j].Time) })
 	sort.Slice(v.Drops, func(i, j int) bool { return v.Drops[i].Count > v.Drops[j].Count })
 
-	v.disambiguateHostEndpoints()
 	v.buildEdges(listeners)
 	return v
 }
 
-// disambiguateHostEndpoints gives host cgroups that share a basename
-// (e.g. /init.scope and /user.slice/user-1000.slice/user@1000.service/
-// init.scope) distinct display names by prefixing parent path components.
-func (v *View) disambiguateHostEndpoints() {
-	var ids []string
-	for id, e := range v.Entities {
-		if e.Endpoint.Kind == KindHost {
-			ids = append(ids, id)
-		}
+// listensOnHost reports whether an entity's sockets are reachable at the
+// node's own addresses. Those of a pod with its own network namespace are
+// not: a host process refused at localhost:8080 has nothing to do with a
+// pod that listens on 8080.
+func (v *View) listensOnHost(entity string) bool {
+	uid, isPod := strings.CutPrefix(entity, "pod:")
+	if !isPod {
+		return true
 	}
-	sort.Strings(ids)
-	used := map[string]bool{}
-	for _, id := range ids {
-		e := v.Entities[id]
-		base := e.Endpoint.Name
-		if !used[base] {
-			used[base] = true
-			continue
-		}
-		cpath := strings.TrimPrefix(e.Endpoint.ID, "host:")
-		if e.Endpoint.Node != "" {
-			cpath = strings.TrimSuffix(cpath, "@"+e.Endpoint.Node)
-		}
-		cpath = strings.Trim(cpath, "/")
-		name := base
-		comps := strings.Split(cpath, "/")
-		for i := len(comps) - 2; i >= 0; i-- {
-			parent := comps[i]
-			for _, suf := range []string{".service", ".scope", ".slice"} {
-				parent = strings.TrimSuffix(parent, suf)
-			}
-			if parent == "" {
-				continue
-			}
-			name = parent + "/" + name
-			if !used[name] {
-				break
-			}
-		}
-		if used[name] {
-			name = cpath
-		}
-		used[name] = true
-		e.Endpoint.Name = name
-	}
+	p := v.Meta.Pod(uid)
+	return p != nil && p.HostNetwork
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
@@ -324,10 +291,38 @@ func (v *View) entityKey(id, node string) string {
 	return id + "@" + node
 }
 
+func trimUnit(name string) string {
+	for _, suf := range []string{".service", ".scope", ".slice"} {
+		name = strings.TrimSuffix(name, suf)
+	}
+	return name
+}
+
+// hostName names a host cgroup after its systemd unit. A unit nested in
+// another service or scope (the init.scope and services of a user's
+// systemd, a node running in a container) carries that one's name too:
+// "user@1000/init" is not the node's "init".
+func hostName(cgroup string) string {
+	dir, base := path.Split(strings.TrimSuffix(cgroup, "/"))
+	name := trimUnit(base)
+	if name == "" {
+		return "host"
+	}
+	for dir = strings.TrimSuffix(dir, "/"); dir != ""; {
+		var parent string
+		dir, parent = path.Split(dir)
+		dir = strings.TrimSuffix(dir, "/")
+		if strings.HasSuffix(parent, ".service") || strings.HasSuffix(parent, ".scope") {
+			return trimUnit(parent) + "/" + name
+		}
+	}
+	return name
+}
+
 // EntityEndpoint resolves an agent entity ID on a node.
 func (v *View) EntityEndpoint(id, node string) Endpoint {
 	if uid, ok := strings.CutPrefix(id, "pod:"); ok {
-		if p := v.Meta.Pods[uid]; p != nil {
+		if p := v.Meta.Pod(uid); p != nil {
 			return v.podEndpoint(p)
 		}
 		short := uid
@@ -337,14 +332,7 @@ func (v *View) EntityEndpoint(id, node string) Endpoint {
 		return Endpoint{Kind: KindPod, ID: id, Name: short, Node: node, Zone: v.Meta.ZoneOf(node)}
 	}
 	if p, ok := strings.CutPrefix(id, "host:"); ok {
-		name := path.Base(p)
-		for _, suf := range []string{".service", ".scope", ".slice"} {
-			name = strings.TrimSuffix(name, suf)
-		}
-		if p == "/" || name == "" || name == "." || name == "/" {
-			name = "host"
-		}
-		return Endpoint{Kind: KindHost, ID: id + "@" + node, Name: name, Node: node, Zone: v.Meta.ZoneOf(node)}
+		return Endpoint{Kind: KindHost, ID: id + "@" + node, Name: hostName(p), Node: node, Zone: v.Meta.ZoneOf(node)}
 	}
 	return Endpoint{Kind: KindUnknown, ID: id + "@" + node, Name: id, Node: node, Zone: v.Meta.ZoneOf(node)}
 }

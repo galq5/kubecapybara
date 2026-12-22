@@ -15,6 +15,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/galq5/kubecapybara/internal/model"
 )
 
 // Meta is a point-in-time view of cluster metadata. It is serialisable so
@@ -34,6 +36,42 @@ type Meta struct {
 	svcByKey     map[string]*Service
 	nodesByIP    map[string]*Node
 	apiServerIPs map[string]bool
+	gone         map[string]gonePod // by UID, see KeepGone
+}
+
+type gonePod struct {
+	pod *Pod
+	at  time.Time
+}
+
+// KeepGone remembers the pods of an earlier Meta that no longer exist for
+// keep: agent data of the last minutes still refers to them, and a crash
+// must not change its name when the crashed pod is deleted.
+func (m *Meta) KeepGone(prev *Meta, keep time.Duration) {
+	if prev == nil || prev == m {
+		return
+	}
+	now := time.Now()
+	m.gone = map[string]gonePod{}
+	for uid, g := range prev.gone {
+		if m.Pods[uid] == nil && now.Sub(g.at) < keep {
+			m.gone[uid] = g
+		}
+	}
+	for uid, p := range prev.Pods {
+		if m.Pods[uid] == nil {
+			m.gone[uid] = gonePod{p, now}
+		}
+	}
+}
+
+// Pod returns a pod by UID, also one that was deleted recently when that
+// is known (see KeepGone).
+func (m *Meta) Pod(uid string) *Pod {
+	if p := m.Pods[uid]; p != nil {
+		return p
+	}
+	return m.gone[uid].pod
 }
 
 // Pod is the subset of a pod we need.
@@ -490,7 +528,7 @@ func LoadPodEvents(ctx context.Context, cs kubernetes.Interface, ns, uid string)
 		if last.IsZero() {
 			last = first
 		}
-		out = append(out, PodEvent{Reason: e.Reason, Message: e.Message, Type: e.Type, First: first, Last: last, Count: e.Count})
+		out = append(out, PodEvent{Reason: model.CleanText(e.Reason), Message: model.CleanText(e.Message), Type: e.Type, First: first, Last: last, Count: e.Count})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].First.Before(out[j].First) })
 	return out, nil
@@ -505,6 +543,32 @@ func (p *Pod) ContainerPort(name string) (uint16, bool) {
 	}
 	return 0, false
 }
+
+// TargetPort resolves a named Service target port on the pod. Metadata
+// saved by older versions has no port names: a single declared port is
+// unambiguous.
+func (p *Pod) TargetPort(name string) (uint16, bool) {
+	if n, ok := p.ContainerPort(name); ok {
+		return n, true
+	}
+	var only int32
+	for _, c := range p.Containers {
+		if len(c.PortNames) > 0 {
+			return 0, false
+		}
+		for _, n := range c.Ports {
+			if only != 0 {
+				return 0, false
+			}
+			only = n
+		}
+	}
+	return uint16(only), only > 0 && only <= 65535
+}
+
+// Finished reports whether the pod ran to completion (a Job's pod, an
+// evicted one): it stays listed but holds no resources.
+func (p *Pod) Finished() bool { return p.Phase == "Succeeded" || p.Phase == "Failed" }
 
 // Requests sums the CPU (millicores) and memory requests and limits of
 // the containers that run for the life of the pod (regular containers and
@@ -533,7 +597,7 @@ func (m *Meta) Index() {
 		m.apiServerIPs[ip] = true
 	}
 	for _, p := range m.Pods {
-		if p.HostNetwork || p.Phase == "Succeeded" || p.Phase == "Failed" {
+		if p.HostNetwork || p.Finished() {
 			continue
 		}
 		for _, ip := range append([]string{p.IP}, p.IPs...) {
@@ -692,7 +756,7 @@ func LoadChanges(ctx context.Context, cs kubernetes.Interface, m *Meta, since ti
 		if t.Before(since) {
 			continue
 		}
-		text := e.Reason + ": " + e.Message
+		text := e.Reason + ": " + model.CleanText(e.Message)
 		if e.Count > 1 {
 			text += fmt.Sprintf(" (×%d)", e.Count)
 		}

@@ -65,10 +65,8 @@ func ControlPlane(v *View) []ControlPlaneComponent {
 			c.RunQP99 = sc.RunQ.P99()
 		}
 		if r := s.Res; r != nil {
-			c.Throttled = ratio(float64(r.Throttled), float64(r.Periods))
-			if r.MemMax > 0 {
-				c.MemPct = float64(r.MemCurrent) / float64(r.MemMax)
-			}
+			c.Throttled = r.WorstThrottling().Ratio()
+			c.MemPct = r.TightestMemory().Ratio()
 		}
 		if io := s.IO; io != nil && io.Lat.Count > 0 {
 			c.DiskP99 = io.Lat.P99()
@@ -156,11 +154,12 @@ func ruleNodeNetwork(v *View) []Finding {
 	for _, n := range v.Nodes {
 		s := n.Stats
 		for name, nic := range s.NICs {
-			// generic rx/tx_dropped also count frames the kernel has no
-			// handler for (LLDP and other unhandled protocols), which is
-			// harmless; real losses show up as errors, missed ring slots,
-			// softnet drops or the drop-reason collector.
-			if bad := nic.RxErrors + nic.TxErrors + nic.RxMissed; bad > 0 {
+			// rx_dropped also counts frames the kernel has no handler for
+			// (LLDP and other unhandled protocols), which is harmless; real
+			// receive losses show up as errors, missed ring slots, softnet
+			// drops or in the drop-reason collector. tx_dropped has no such
+			// harmless cause.
+			if bad := nic.RxErrors + nic.TxErrors + nic.RxMissed + nic.TxDropped; bad > 0 {
 				add(n.Name, fmt.Sprintf("%s/%s: rx errors %d, missed %d, dropped %d; tx errors %d, dropped %d",
 					n.Name, name, nic.RxErrors, nic.RxMissed, nic.RxDropped, nic.TxErrors, nic.TxDropped))
 				score += float64(bad)

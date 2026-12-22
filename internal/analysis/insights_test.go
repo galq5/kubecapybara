@@ -272,14 +272,15 @@ func TestServiceBalanceNamedTargetPort(t *testing.T) {
 	}
 }
 
-// The node-network rule must not fire on rx_dropped/tx_dropped alone:
-// unhandled protocols such as LLDP are counted there on normal networks.
+// The node-network rule must not fire on rx_dropped alone: unhandled
+// protocols such as LLDP are counted there on normal networks. Transmit
+// drops have no such harmless cause.
 func TestNodeNetworkIgnoresHarmlessNICDrops(t *testing.T) {
 	now := time.Now()
 	meta := &k8smeta.Meta{Pods: map[string]*k8smeta.Pod{}, Nodes: map[string]*k8smeta.Node{}}
 	meta.Index()
 	snap := &model.Snapshot{Node: "n1", From: now.Add(-time.Minute), To: now,
-		NodeStats: model.NodeStats{NICs: map[string]*model.NICStats{"eth0": {RxDropped: 1234, TxDropped: 56}}}}
+		NodeStats: model.NodeStats{NICs: map[string]*model.NICStats{"eth0": {RxDropped: 1234}}}}
 	v := Build([]*model.Snapshot{snap}, meta, Options{})
 	if fs := ruleNodeNetwork(v); len(fs) != 0 {
 		t.Fatalf("harmless NIC drops flagged: %+v", fs)
@@ -290,6 +291,11 @@ func TestNodeNetworkIgnoresHarmlessNICDrops(t *testing.T) {
 	v = Build([]*model.Snapshot{snap2}, meta, Options{})
 	if fs := ruleNodeNetwork(v); len(fs) != 1 {
 		t.Fatalf("NIC ring misses not reported: %+v", fs)
+	}
+	snap3 := &model.Snapshot{Node: "n1", From: now.Add(-time.Minute), To: now,
+		NodeStats: model.NodeStats{NICs: map[string]*model.NICStats{"eth0": {TxDropped: 7}}}}
+	if fs := ruleNodeNetwork(Build([]*model.Snapshot{snap3}, meta, Options{})); len(fs) != 1 {
+		t.Fatalf("transmit drops not reported: %+v", fs)
 	}
 }
 
@@ -315,7 +321,7 @@ func TestNodeReportsBothEndpoints(t *testing.T) {
 	s2 := &model.Snapshot{Node: "n2", From: now.Add(-time.Minute), To: now,
 		Entities: map[string]*model.EntityStats{"pod:s": ent("pod:s")},
 		Pairs: []*model.Pair{{Client: "10.0.0.1", Server: "10.0.0.2", Port: 80, Side: "server", Owner: "pod:s",
-			BytesTx: 400, BytesRx: 300, Retrans: 7}}}
+			BytesTx: 500, BytesRx: 1000, Retrans: 7}}}
 	v := Build([]*model.Snapshot{s1, s2}, m, Options{})
 	if len(v.Edges) != 1 || v.Edges[0].Side != "both" {
 		t.Fatalf("expected one edge observed on both sides: %+v", v.Edges)

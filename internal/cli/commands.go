@@ -409,7 +409,7 @@ func (o *options) cmdCost() *cobra.Command {
 			}, func(st render.Style, r *tui.Result) error {
 				render.Section(os.Stdout, st, "Cost per "+by)
 				render.CostByGroup(os.Stdout, st, analysis.CostByGroup(r.View, label, price, egress), by, o.filt())
-				render.Cost(os.Stdout, st, r.View, o.filt())
+				render.Cost(os.Stdout, st, r.View, o.filt(), price)
 				return nil
 			})
 		},
@@ -464,10 +464,13 @@ func (o *options) cmdMap() *cobra.Command {
 }
 
 func (o *options) cmdNetpol() *cobra.Command {
-	return &cobra.Command{
+	var partial bool
+	c := &cobra.Command{
 		Use:   "netpol <workload>",
 		Short: "Generate a NetworkPolicy from observed traffic (e.g. deployment/payments)",
-		Args:  cobra.ExactArgs(1),
+		Long: "Allows the TCP traffic observed for the workload and cluster DNS. Fails when it knows of traffic the policy " +
+			"would block (no data from a node its pods run on, SIP/RTP media, peers without an address).",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if o.window < 10*time.Minute {
 				o.window = time.Hour
@@ -491,7 +494,12 @@ func (o *options) cmdNetpol() *cobra.Command {
 			if ns == "" {
 				ns = guessWorkloadNamespace(res.View, workload)
 			}
-			y, err := analysis.SuggestNetworkPolicy(res.View, ns, workload)
+			o.warn(res)
+			suggest := analysis.SuggestNetworkPolicy
+			if partial {
+				suggest = analysis.SuggestPartialNetworkPolicy
+			}
+			y, err := suggest(res.View, ns, workload)
 			if err != nil {
 				return err
 			}
@@ -499,6 +507,8 @@ func (o *options) cmdNetpol() *cobra.Command {
 			return nil
 		},
 	}
+	c.Flags().BoolVar(&partial, "allow-partial", false, "print the policy even if it would block known traffic, listing that traffic in its header")
+	return c
 }
 
 func (o *options) cmdProfile() *cobra.Command {
