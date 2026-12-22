@@ -62,7 +62,7 @@ func cqlRequest(b []byte) string {
 		n := int(be32(body))
 		q := body[4:]
 		if n > len(q) {
-			return truncatedSQL(string(q))
+			return truncatedSQL(string(q), NormalizeSQL)
 		}
 		if n >= 0 {
 			q = q[:n]
@@ -102,14 +102,32 @@ func mongoRequest(b []byte) string {
 
 var (
 	sqlString = regexp.MustCompile(`'(?:[^']|'')*'?`)
-	sqlNumber = regexp.MustCompile(`\b\d+(?:\.\d+)?\b`)
-	sqlSpace  = regexp.MustCompile(`\s+`)
-	sqlIn     = regexp.MustCompile(`(?i)\bIN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)`)
+	// strings with backslash escapes: E'...' in Postgres, any in MySQL,
+	// where double quotes delimit strings too (they quote identifiers in
+	// the other dialects)
+	sqlEscString   = regexp.MustCompile(`\b[eE]'(?:[^'\\]|\\.|'')*'?`)
+	mysqlString    = regexp.MustCompile(`(?s)'(?:[^'\\]|\\.|'')*'?|"(?:[^"\\]|\\.|"")*"?`)
+	sqlDollarQuote = regexp.MustCompile(`(?s)\$\$.*?(?:\$\$|$)`)
+	sqlNumber      = regexp.MustCompile(`\b(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b`)
+	sqlSpace       = regexp.MustCompile(`\s+`)
+	sqlIn          = regexp.MustCompile(`(?i)\bIN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)`)
 )
 
-// NormalizeSQL replaces literals with ? so statements aggregate by shape.
+// NormalizeSQL replaces literals with ? so statements aggregate by shape
+// and carry no data.
 func NormalizeSQL(q string) string {
-	q = sqlString.ReplaceAllString(q, "?")
+	q = sqlDollarQuote.ReplaceAllString(q, "?")
+	q = sqlEscString.ReplaceAllString(q, "?")
+	return normalizeSQL(sqlString.ReplaceAllString(q, "?"))
+}
+
+// NormalizeMySQL is NormalizeSQL for the MySQL dialect.
+func NormalizeMySQL(q string) string {
+	return normalizeSQL(mysqlString.ReplaceAllString(q, "?"))
+}
+
+// normalizeSQL does what is left once strings are replaced.
+func normalizeSQL(q string) string {
 	q = sqlNumber.ReplaceAllString(q, "?")
 	q = sqlIn.ReplaceAllString(q, "IN (?)")
 	q = strings.TrimSpace(sqlSpace.ReplaceAllString(q, " "))
@@ -123,11 +141,11 @@ func NormalizeSQL(q string) string {
 // truncatedSQL normalizes a statement that was cut by the capture size: it
 // drops the partial last word so the same statement always aggregates under
 // the same text, whatever the length of the literals before the cut.
-func truncatedSQL(q string) string {
+func truncatedSQL(q string, normalize func(string) string) string {
 	if i := strings.LastIndexAny(q, " \t\n"); i > 0 {
 		q = q[:i]
 	}
-	return NormalizeSQL(q) + " …"
+	return normalize(q) + " …"
 }
 
 // sqlText normalizes b up to its NUL terminator, marking it truncated when
@@ -136,7 +154,7 @@ func sqlText(b []byte) string {
 	if i := bytes.IndexByte(b, 0); i >= 0 {
 		return NormalizeSQL(string(b[:i]))
 	}
-	return truncatedSQL(string(b))
+	return truncatedSQL(string(b), NormalizeSQL)
 }
 
 func cstring(b []byte) string {
@@ -171,9 +189,9 @@ func ParseDBRequest(proto uint8, b []byte) string {
 			plen := int(b[0]) | int(b[1])<<8 | int(b[2])<<16
 			q := b[5:]
 			if plen-1 > len(q) {
-				return truncatedSQL(string(q))
+				return truncatedSQL(string(q), NormalizeMySQL)
 			}
-			return NormalizeSQL(cstring(q))
+			return NormalizeMySQL(cstring(q))
 		}
 	case protoRedis:
 		return redisCommand(b)

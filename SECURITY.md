@@ -33,9 +33,14 @@ level component.
   `services/proxy` for the hub) in the agent namespace. The data is cluster
   wide: someone allowed to query the agents sees every namespace.
 * **Secrets in command lines.** Values of arguments that look like secrets
-  (`--password=…`, `TOKEN=…`, `--api-key …`) are masked before they are
-  stored. This is a heuristic: a secret passed under an unusual name is
-  recorded as is.
+  (`--password=…`, `TOKEN=…`, `--api-key …`), `Authorization` and `Cookie`
+  headers, credentials in URLs, the password flags of common tools and
+  tokens of well-known formats are masked before they are stored. This is a
+  heuristic: a secret passed in an unusual way is recorded as is.
+* **Untrusted text.** HTTP paths, DNS names, SQL and command lines come from
+  workloads and whoever sends them requests. Clients replace the control
+  characters in them before anything is shown, so they cannot act on your
+  terminal.
 * **Metrics.** `/metrics` carries HTTP paths, statement shapes and file
   paths as label values (IDs in paths and literals in SQL are replaced), and
   is not authenticated.

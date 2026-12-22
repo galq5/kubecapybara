@@ -203,7 +203,7 @@ func (m *metrics) observe(w *Window) {
 		}
 		if r := e.Res; r != nil {
 			m.gauge("capybara_memory_bytes", "Pod memory working set (memory.current minus inactive_file).", el, float64(r.MemCurrent), now)
-			m.counter("capybara_cpu_throttled_periods_total", "CFS periods throttled.", el, float64(r.Throttled), now)
+			m.counter("capybara_cpu_throttled_periods_total", "CFS periods throttled (of the pod's most throttled container).", el, float64(r.WorstThrottling().Throttled), now)
 		}
 	}
 	for _, p := range w.Pairs {

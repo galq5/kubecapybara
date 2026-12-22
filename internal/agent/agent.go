@@ -345,8 +345,8 @@ func (a *Agent) Snapshot(from, to time.Time, lite bool) *model.Snapshot {
 // noteCgroup is called when an exec is seen in a cgroup. New containers
 // (created within the last minute) start a startup timeline and get their
 // connects traced for a few minutes.
-func (a *Agent) noteCgroup(id uint64, at time.Time) *cgroups.Info {
-	info := a.resolver.Lookup(id)
+func (a *Agent) noteCgroup(id uint64, pid uint32, at time.Time) *cgroups.Info {
+	info := a.resolver.LookupPID(id, a.cfg.ProcRoot, pid)
 	if info.PodUID == "" {
 		return info
 	}

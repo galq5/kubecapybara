@@ -445,6 +445,125 @@ type Resources struct {
 	// CPUPeakMilli is the highest CPU usage of any collection interval in
 	// the range (max-merged, so minute rollups keep it for hours).
 	CPUPeakMilli float64 `json:"cpuPeakMilli,omitempty"`
+	// Containers holds the containers that have a limit of their own, by
+	// container ID. The kernel enforces limits per container: the pod's
+	// cgroup has none when any container has none, is the sum of all of
+	// them otherwise, and does not count its containers' throttling.
+	Containers map[string]*ContainerRes `json:"containers,omitempty"`
+}
+
+// ContainerRes is the usage of one container against its own limits.
+type ContainerRes struct {
+	// gauges (latest)
+	MemCurrent    uint64    `json:"memCurrent,omitempty"` // working set
+	MemMax        uint64    `json:"memMax,omitempty"`     // 0 = unlimited
+	CPUQuotaMilli uint64    `json:"cpuQuotaMilli,omitempty"`
+	SampledAt     time.Time `json:"sampledAt,omitempty"`
+	MemPeak       uint64    `json:"memPeak,omitempty"` // highest working set sample
+	// counters (deltas)
+	Periods     uint64 `json:"periods,omitempty"`
+	Throttled   uint64 `json:"throttled,omitempty"`
+	ThrottledUs uint64 `json:"throttledUs,omitempty"`
+}
+
+// Merge adds o into c (gauges take the latest sample).
+func (c *ContainerRes) Merge(o *ContainerRes) {
+	if !o.SampledAt.Before(c.SampledAt) {
+		c.MemCurrent, c.MemMax, c.CPUQuotaMilli, c.SampledAt = o.MemCurrent, o.MemMax, o.CPUQuotaMilli, o.SampledAt
+	}
+	c.MemPeak = max(c.MemPeak, o.MemPeak)
+	c.Periods += o.Periods
+	c.Throttled += o.Throttled
+	c.ThrottledUs += o.ThrottledUs
+}
+
+// MaxContainers bounds Resources.Containers: a crash loop leaves one entry
+// per restart behind, and the oldest say the least.
+const MaxContainers = 32
+
+func (r *Resources) mergeContainer(id string, o *ContainerRes) {
+	if r.Containers == nil {
+		r.Containers = map[string]*ContainerRes{}
+	}
+	c, ok := r.Containers[id]
+	if !ok {
+		c = &ContainerRes{}
+		r.Containers[id] = c
+	}
+	c.Merge(o)
+	if len(r.Containers) > MaxContainers {
+		oldest := ""
+		for k, x := range r.Containers {
+			if oldest == "" || x.SampledAt.Before(r.Containers[oldest].SampledAt) ||
+				(x.SampledAt.Equal(r.Containers[oldest].SampledAt) && k < oldest) {
+				oldest = k
+			}
+		}
+		delete(r.Containers, oldest)
+	}
+}
+
+// MemoryLevel is memory usage against the limit of a pod or, with
+// Container set, of one of its containers.
+type MemoryLevel struct {
+	Container      string // container ID, "" for the pod as a whole
+	Current, Limit uint64
+}
+
+// Ratio is usage as a share of the limit (0 without a limit).
+func (m MemoryLevel) Ratio() float64 { return div(m.Current, m.Limit) }
+
+// TightestMemory returns the level closest to its memory limit: the pod or
+// one of its running containers. Limit is 0 when nothing has a limit.
+func (r *Resources) TightestMemory() MemoryLevel {
+	best := MemoryLevel{Current: r.MemCurrent, Limit: r.MemMax}
+	for id, c := range r.Containers {
+		if c.MemMax == 0 || !c.SampledAt.Equal(r.SampledAt) { // gone: restarted since
+			continue
+		}
+		l := MemoryLevel{Container: id, Current: c.MemCurrent, Limit: c.MemMax}
+		if best.Limit == 0 || l.Ratio() > best.Ratio() || (l.Ratio() == best.Ratio() && best.Container != "" && id < best.Container) {
+			best = l
+		}
+	}
+	return best
+}
+
+// ThrottleLevel is CFS throttling of a pod or, with Container set, of one
+// of its containers.
+type ThrottleLevel struct {
+	Container                       string // container ID, "" for the pod as a whole
+	Periods, Throttled, ThrottledUs uint64
+	QuotaMilli                      uint64
+}
+
+// Ratio is the share of periods that were throttled.
+func (t ThrottleLevel) Ratio() float64 { return div(t.Throttled, t.Periods) }
+
+// minThrottlePeriods is how many CFS periods a level needs before its
+// ratio says anything (100ms each).
+const minThrottlePeriods = 10
+
+// WorstThrottling returns the level throttled most: the pod or one of its
+// containers.
+func (r *Resources) WorstThrottling() ThrottleLevel {
+	best := ThrottleLevel{Periods: r.Periods, Throttled: r.Throttled, ThrottledUs: r.ThrottledUs, QuotaMilli: r.CPUQuotaMilli}
+	for id, c := range r.Containers {
+		l := ThrottleLevel{Container: id, Periods: c.Periods, Throttled: c.Throttled, ThrottledUs: c.ThrottledUs, QuotaMilli: c.CPUQuotaMilli}
+		if l.Periods == 0 {
+			continue
+		}
+		enough, bestEnough := l.Periods >= minThrottlePeriods, best.Periods >= minThrottlePeriods
+		switch {
+		case enough != bestEnough:
+			if enough {
+				best = l
+			}
+		case l.Ratio() > best.Ratio() || (l.Ratio() == best.Ratio() && best.Container != "" && id < best.Container):
+			best = l
+		}
+	}
+	return best
 }
 
 // Merge adds o into r (gauges take the latest sample).
@@ -473,6 +592,9 @@ func (r *Resources) Merge(o *Resources) {
 	r.ThrottledUs += o.ThrottledUs
 	r.OOMKills += o.OOMKills
 	r.WallUs += o.WallUs
+	for id, c := range o.Containers {
+		r.mergeContainer(id, c)
+	}
 }
 
 // DNSStats summarises DNS traffic of an entity (as a client or a server).
@@ -727,6 +849,20 @@ type ResourceSample struct {
 	MemMax       uint64    `json:"memMax,omitempty"`
 	CPUMilli     float64   `json:"cpuMilli"`
 	ThrottledPct float64   `json:"throttledPct,omitempty"`
+	// The container closest to its own memory limit, when it is closer
+	// than the pod as a whole.
+	Container    string `json:"ctr,omitempty"`
+	ContainerMem uint64 `json:"ctrMem,omitempty"`
+	ContainerMax uint64 `json:"ctrMax,omitempty"`
+}
+
+// Memory returns the usage and limit that matter: those of the container
+// closest to its limit, or the pod's.
+func (s ResourceSample) Memory() (current, limit uint64) {
+	if s.ContainerMax > 0 {
+		return s.ContainerMem, s.ContainerMax
+	}
+	return s.MemCurrent, s.MemMax
 }
 
 // CrashReport is a frozen flight recorder snapshot taken when a container

@@ -1,6 +1,7 @@
 package cgroups
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -71,5 +72,75 @@ func TestLookupResolvesNewCgroupImmediately(t *testing.T) {
 	info := r.Lookup(id)
 	if info.PodUID != "8b5a2c1e-1234-4abc-9def-0123456789ab" || info.Entity == "" || info.Entity[:4] != "pod:" {
 		t.Fatalf("new cgroup not resolved: %+v", info)
+	}
+}
+
+func ino(t *testing.T, dir string) uint64 {
+	t.Helper()
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Sys().(*syscall.Stat_t).Ino
+}
+
+// Counters and events of a container still arrive after its cgroup is
+// removed, and other containers starting meanwhile cause rescans.
+func TestLookupRemembersRemovedCgroups(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "kubepods", "pod8b5a2c1e-1234-4abc-9def-0123456789ab", hex64)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := NewResolver(root)
+	id := ino(t, dir)
+	if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
+		t.Fatal(err)
+	}
+	r.Lookup(1 << 60) // unknown: rescans
+	if e := r.Entity(id); e != "pod:8b5a2c1e-1234-4abc-9def-0123456789ab" {
+		t.Fatalf("removed container resolved to %s", e)
+	}
+	if len(r.Pods()) != 0 || r.Paths()["/kubepods/pod8b5a2c1e-1234-4abc-9def-0123456789ab"] || len(r.IDsForEntity("pod:8b5a2c1e-1234-4abc-9def-0123456789ab")) != 0 {
+		t.Fatal("a removed cgroup is listed as existing")
+	}
+}
+
+// Many ids nobody knows must not cost a walk of the hierarchy each.
+func TestUnknownIDsShareAScanBudget(t *testing.T) {
+	r := NewResolver(t.TempDir())
+	for i := 0; i < 500; i++ {
+		r.Lookup(1<<60 + uint64(i))
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if n := len(r.unknown); n < 1 || n > scanBurst+1 { // ids given up on after a scan
+		t.Fatalf("%d scans for 500 unknown ids", n)
+	}
+}
+
+// More containers start per second than the hierarchy is rescanned: the
+// process that was seen leads to its cgroup.
+func TestLookupPIDNeedsNoScan(t *testing.T) {
+	root, proc := t.TempDir(), t.TempDir()
+	r := NewResolver(root)
+	for i := 0; i < 3*scanBurst; i++ {
+		rel := fmt.Sprintf("/kubepods/pod8b5a2c1e-1234-4abc-9def-0123456789ab/%064x", i)
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(proc, "42"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proc, "42", "cgroup"), []byte("0::"+rel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		id := ino(t, filepath.Join(root, rel))
+		if info := r.LookupPID(id, proc, 42); info.Path != rel || info.PodUID == "" {
+			t.Fatalf("container %d: %+v", i, info)
+		}
+		if e := r.Entity(id); e != "pod:8b5a2c1e-1234-4abc-9def-0123456789ab" {
+			t.Fatalf("not remembered: %s", e)
+		}
 	}
 }

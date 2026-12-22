@@ -37,7 +37,7 @@ test:
 # (verifier check) and run the live collector tests against real sockets.
 test-bpf:
 	sudo -E env "PATH=$$PATH" go test -count=1 -v ./internal/bpf/
-	sudo -E env "PATH=$$PATH" go test -count=1 -v -run TestListenerSurvivesAccept ./internal/agent/
+	sudo -E env "PATH=$$PATH" go test -count=1 -v -run 'TestListenerSurvivesAccept|TestLive' ./internal/agent/
 
 # Formatting and static checks (also run by CI).
 lint:

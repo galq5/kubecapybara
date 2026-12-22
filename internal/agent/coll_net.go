@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/cilium/ebpf/ringbuf"
@@ -19,6 +20,22 @@ const (
 	netEvConnectDone  = 3
 	netEvUnlisten     = 4
 )
+
+// connCanceled is the result of a connect the application gave up on before
+// an answer could be missed (-ECANCELED, set by the eBPF program).
+const connCanceled = -125
+
+func connFailReason(res int32) string {
+	switch syscall.Errno(-res) {
+	case syscall.ECONNREFUSED:
+		return "refused"
+	case syscall.ETIMEDOUT:
+		return "timed out"
+	case syscall.EHOSTUNREACH, syscall.ENETUNREACH:
+		return "unreachable"
+	}
+	return "failed (" + errnoName(res) + ")"
+}
 
 // netCollector: TCP pairs, connect errors, listens and startup connects.
 type netCollector struct {
@@ -123,17 +140,20 @@ func (c *netCollector) handleEvent(ev *bpf.NetNetEvent) {
 		})
 	case netEvConnectDone:
 		lat := time.Duration(ev.LatencyUs) * time.Microsecond
-		if ev.Result == 0 {
+		if ev.Result == connCanceled {
+			a.rec.Add(model.Event{
+				Time: t, Entity: info.Entity, Type: model.EvConnect, Comm: comm,
+				Message: fmt.Sprintf("connect to %s:%d abandoned by the application after %s", addr, ev.Port, lat.Round(time.Microsecond)),
+				Fields:  map[string]string{"dst": addr, "port": fmt.Sprint(ev.Port), "phase": "abandoned"},
+			})
+		} else if ev.Result == 0 {
 			a.rec.Add(model.Event{
 				Time: t, Entity: info.Entity, Type: model.EvConnect, Comm: comm,
 				Message: fmt.Sprintf("connected to %s:%d in %s", addr, ev.Port, lat.Round(time.Microsecond)),
 				Fields:  map[string]string{"dst": addr, "port": fmt.Sprint(ev.Port), "phase": "done", "latencyUs": fmt.Sprint(ev.LatencyUs)},
 			})
 		} else {
-			reason := "refused"
-			if ev.Result == -110 {
-				reason = "timed out"
-			}
+			reason := connFailReason(ev.Result)
 			a.rec.Add(model.Event{
 				Time: t, Entity: info.Entity, Type: model.EvConnFail, Severity: model.SevWarn, Comm: comm,
 				Message: fmt.Sprintf("connect to %s:%d %s after %s", addr, ev.Port, reason, lat.Round(time.Microsecond)),

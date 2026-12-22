@@ -183,6 +183,17 @@ static __always_inline int is_response(const char *b)
 	return b[0] == 'H' && b[1] == 'T' && b[2] == 'T' && b[3] == 'P' && b[4] == '/';
 }
 
+/* "HTTP/1.1 100 Continue\r\n\r\n": the length of this interim response as
+ * servers send it, without headers */
+#define CONTINUE_LEN 25
+
+/* An interim response (100 Continue, 102, 103): the final one follows. 101
+ * Switching Protocols is final. */
+static __always_inline int is_interim(const char *b)
+{
+	return b[8] == ' ' && b[9] == '1' && !(b[10] == '0' && b[11] == '1');
+}
+
 /* database client requests (only checked for writes). The length fields of
  * the protocols must agree with the size of the write to keep unrelated
  * binary writes (other protocols, files) out. */
@@ -246,7 +257,7 @@ static __always_inline __u8 mux_request(const char *b, __s64 len, __u32 *id)
 	return 0;
 }
 
-static __always_inline void emit(struct pending_req *p, struct pending_req *resp, __u32 tgid)
+static __always_inline void emit(struct pending_req *p, const char *resp, __u32 tgid)
 {
 	struct http_event *ev = bpf_ringbuf_reserve(&http_events, sizeof(*ev), 0);
 
@@ -260,7 +271,7 @@ static __always_inline void emit(struct pending_req *p, struct pending_req *resp
 	ev->proto = p->proto;
 	ev->off = p->off;
 	__builtin_memcpy(ev->req, p->req, REQ_MAX);
-	__builtin_memcpy(ev->resp, resp->req, RESP_MAX);
+	__builtin_memcpy(ev->resp, resp, RESP_MAX);
 	bpf_ringbuf_submit(ev, 0);
 }
 
@@ -295,13 +306,21 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 	}
 	if (is_response(req->req)) {
 		struct pending_req *p = bpf_map_lookup_elem(&pending, &key);
+		const char *resp = req->req;
 
 		if (!p || p->proto != PROTO_HTTP)
 			return;
+		if (is_interim(resp)) {
+			/* keep waiting, unless the final response came in the
+			 * same buffer */
+			resp += CONTINUE_LEN;
+			if (!is_response(resp) || is_interim(resp))
+				return;
+		}
 		/* server answers with write(), client receives with read() */
 		if ((p->role == ROLE_SERVER && is_read) || (p->role == ROLE_CLIENT && !is_read))
 			return;
-		emit(p, req, key.tgid);
+		emit(p, resp, key.tgid);
 		bpf_map_delete_elem(&pending, &key);
 		return;
 	}
@@ -358,7 +377,7 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 		struct pending_req *p = bpf_map_lookup_elem(&pending, &key);
 
 		if (p && p->proto != PROTO_HTTP) {
-			emit(p, req, key.tgid);
+			emit(p, req->req, key.tgid);
 			bpf_map_delete_elem(&pending, &key);
 			return;
 		}
@@ -382,7 +401,7 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 		p = bpf_map_lookup_elem(&pending_mux, &mk);
 		if (!p)
 			return;
-		emit(p, req, key.tgid);
+		emit(p, req->req, key.tgid);
 		bpf_map_delete_elem(&pending_mux, &mk);
 	}
 }

@@ -8,11 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/galq5/kubecapybara/internal/cgroups"
 	"github.com/galq5/kubecapybara/internal/model"
 )
 
 // cgroupfsCollector reads per-pod cgroup v2 statistics: memory, CPU usage,
-// CFS throttling, OOM kill counters and pressure stall information.
+// CFS throttling, OOM kill counters and pressure stall information, plus
+// memory and throttling of each container against its own limits.
 type cgroupfsCollector struct {
 	a    *Agent
 	prev map[string]cgCounters
@@ -119,6 +121,54 @@ func readWorkingSet(dir string) uint64 {
 	return cur - inactive
 }
 
+// containers reads the containers of a pod cgroup that have a limit of
+// their own. first is true on the first look at the pod: its counters
+// then include time before the agent.
+func (c *cgroupfsCollector) containers(entity, podDir string, now time.Time, first bool, seen map[string]bool) map[string]*model.ContainerRes {
+	entries, err := os.ReadDir(podDir)
+	if err != nil {
+		return nil
+	}
+	var out map[string]*model.ContainerRes
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		_, id, _ := cgroups.ParsePath("/" + e.Name())
+		if id == "" {
+			continue
+		}
+		dir := filepath.Join(podDir, e.Name())
+		memMax, _ := readUint(filepath.Join(dir, "memory.max"))
+		quota := readCPUMax(filepath.Join(dir, "cpu.max"))
+		if memMax == 0 && quota == 0 {
+			continue // no limits (or the sandbox)
+		}
+		r := &model.ContainerRes{MemMax: memMax, CPUQuotaMilli: quota, SampledAt: now}
+		if memMax > 0 {
+			r.MemCurrent = readWorkingSet(dir)
+			r.MemPeak = r.MemCurrent
+		}
+		if quota > 0 {
+			cpu := readKV(filepath.Join(dir, "cpu.stat"))
+			cur := cgCounters{at: now, periods: cpu["nr_periods"], throttled: cpu["nr_throttled"], throttledUs: cpu["throttled_usec"]}
+			key := entity + "|" + id
+			prev, ok := c.prev[key]
+			if ok || !first { // a container that appeared since the last look starts from zero
+				r.Periods = sub(cur.periods, prev.periods)
+				r.Throttled = sub(cur.throttled, prev.throttled)
+				r.ThrottledUs = sub(cur.throttledUs, prev.throttledUs)
+			}
+			c.prev[key], seen[key] = cur, true
+		}
+		if out == nil {
+			out = map[string]*model.ContainerRes{}
+		}
+		out[id] = r
+	}
+	return out
+}
+
 func (c *cgroupfsCollector) Collect(w *Window) {
 	now := time.Now()
 	seen := map[string]bool{}
@@ -150,7 +200,9 @@ func (c *cgroupfsCollector) Collect(w *Window) {
 			PSIIO:         readPSI(filepath.Join(dir, "io.pressure")),
 			SampledAt:     now,
 		}
-		if prev, ok := c.prev[entity]; ok {
+		prev, known := c.prev[entity]
+		res.Containers = c.containers(entity, dir, now, !known, seen)
+		if known {
 			res.CPUUsageUs = sub(cur.usageUs, prev.usageUs)
 			res.Periods = sub(cur.periods, prev.periods)
 			res.Throttled = sub(cur.throttled, prev.throttled)
@@ -172,8 +224,9 @@ func (c *cgroupfsCollector) Collect(w *Window) {
 			sample.CPUMilli = float64(res.CPUUsageUs) / float64(res.WallUs) * 1000
 			res.CPUPeakMilli = sample.CPUMilli
 		}
-		if res.Periods > 0 {
-			sample.ThrottledPct = float64(res.Throttled) / float64(res.Periods) * 100
+		sample.ThrottledPct = res.WorstThrottling().Ratio() * 100
+		if l := res.TightestMemory(); l.Container != "" {
+			sample.Container, sample.ContainerMem, sample.ContainerMax = l.Container, l.Current, l.Limit
 		}
 		e := w.Entity(entity)
 		e.PodUID = uid

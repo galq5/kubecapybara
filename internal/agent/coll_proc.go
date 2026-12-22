@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -70,14 +69,6 @@ func termKey(entity string, pid uint32) string {
 // terminationGrace is how long after a SIGTERM to PID 1 an exit (or the
 // final SIGKILL) is considered part of a requested termination.
 const terminationGrace = 15 * time.Minute
-
-var secretArg = regexp.MustCompile(`(?i)((?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?|auth)[a-z0-9_-]*\s*[=:]\s*|--?(?:password|passwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?)[a-z0-9_-]*\s+)("[^"]*"|'[^']*'|\S+)`)
-
-// RedactArgs masks values of secret-looking arguments (--password=x,
-// TOKEN=y, --api-key z) so command lines can be shown safely.
-func RedactArgs(args string) string {
-	return secretArg.ReplaceAllString(args, "${1}***")
-}
 
 // isTermination reports whether an exit/kill of a container's PID 1
 // (termKey) is a requested termination rather than a crash.
@@ -154,7 +145,7 @@ func (c *procCollector) handle(ev *bpf.ProcCapyProcEvent) {
 
 	switch ev.Type {
 	case procEvExec:
-		info := a.noteCgroup(ev.Cgroup, t)
+		info := a.noteCgroup(ev.Cgroup, ev.Pid, t)
 		if info.PodUID == "" {
 			return // host processes are too noisy for the event log
 		}

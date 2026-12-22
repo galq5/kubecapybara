@@ -40,6 +40,11 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define RTT_SAMPLE_NS (100ULL * 1000 * 1000)
 #define LARGE_SEGMENT 1200
 
+/* the kernel retransmits an unanswered SYN after 1s */
+#define SYN_RTO_NS (1000ULL * 1000 * 1000)
+
+#define ECANCELED 125
+
 #define EV_LISTEN 1
 #define EV_CONNECT_START 2
 #define EV_CONNECT_DONE 3
@@ -434,12 +439,24 @@ int BPF_PROG(on_state, struct sock *sk, int oldstate, int newstate)
 		val = pair_for_info(sk, info);
 		if (val) {
 			if (oldstate == TCP_SYN_SENT) {
-				__s32 res = info->got_rst ? -111 /* ECONNREFUSED */ : -110 /* ETIMEDOUT */;
+				int err = BPF_CORE_READ(sk, sk_err);
+				__s32 res;
 
-				if (info->got_rst)
+				if (info->got_rst) {
+					res = -111; /* ECONNREFUSED */
 					__sync_fetch_and_add(&val->refused, 1);
-				else
+				} else if (err || info->syn_retrans || now - info->start_ns >= SYN_RTO_NS) {
+					/* the kernel gave up (or an ICMP error came
+					 * back), or the application did after waiting
+					 * longer than a SYN takes to be repeated */
+					res = err ? -err : -110 /* ETIMEDOUT */;
 					__sync_fetch_and_add(&val->timeouts, 1);
+				} else {
+					/* closed by the application before an answer
+					 * could be missed: it raced several addresses
+					 * or was cancelled. Not a network problem. */
+					res = -ECANCELED;
+				}
 				if (info->traced)
 					emit_connect(sk, EV_CONNECT_DONE, res, (now - info->start_ns) / 1000,
 						     sock_cgroup_id(sk));
