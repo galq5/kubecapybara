@@ -1,7 +1,7 @@
 # The eBPF objects are pre-compiled and committed (internal/bpf/*.o), so the
 # image build only needs the Go toolchain. Run `make generate` after changing
 # anything under bpf/.
-FROM golang:1.24 AS build
+FROM golang:1.27 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
