@@ -125,6 +125,40 @@ struct {
 
 const struct http_event *unused_http_event __attribute__((unused));
 
+#define CAPY_S_IFMT 0170000
+#define CAPY_S_IFSOCK 0140000
+
+/* L7 parsing must only see socket I/O: the read/write tracepoints also fire
+ * for files, pipes and ttys, and file contents that happen to start with
+ * HTTP/DB headers caused bogus routes/statements (a SQLite write looked like
+ * a Kafka Produce request with a 30s latency). */
+static __always_inline int is_socket_fd(__u32 fd)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct files_struct *files = BPF_CORE_READ(task, files);
+	struct fdtable *fdt;
+	struct file **fdarray;
+	struct file *file = 0;
+	struct inode *inode;
+	__u16 mode;
+
+	if (!files)
+		return 0;
+	fdt = BPF_CORE_READ(files, fdt);
+	if (!fdt || fd >= BPF_CORE_READ(fdt, max_fds))
+		return 0;
+	fdarray = BPF_CORE_READ(fdt, fd);
+	if (!fdarray)
+		return 0;
+	if (bpf_probe_read_kernel(&file, sizeof(file), &fdarray[fd]) || !file)
+		return 0;
+	inode = BPF_CORE_READ(file, f_inode);
+	if (!inode)
+		return 0;
+	mode = BPF_CORE_READ(inode, i_mode);
+	return (mode & CAPY_S_IFMT) == CAPY_S_IFSOCK;
+}
+
 static __always_inline int is_request(const char *b)
 {
 	if (b[0] == 'G' && b[1] == 'E' && b[2] == 'T' && b[3] == ' ')
@@ -239,7 +273,7 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 	__u32 n;
 
 	/* DB replies can be tiny (redis "+OK\r\n") */
-	if (len < 1 || !buf)
+	if (len < 1 || !buf || !is_socket_fd(fd))
 		return;
 	req = bpf_map_lookup_elem(&scratch, &zero);
 	if (!req)

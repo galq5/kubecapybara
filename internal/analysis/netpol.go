@@ -99,6 +99,35 @@ func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
 		}
 		return networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: fmt.Sprintf("%s/%d", a.WithZone(""), bits)}}, true
 	}
+	ipPeers := func(ips ...string) []networkingv1.NetworkPolicyPeer {
+		var peers []networkingv1.NetworkPolicyPeer
+		seen := map[string]bool{}
+		for _, ip := range ips {
+			if ip == "" || seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			if p, ok := ipPeer(ip); ok {
+				peers = append(peers, p)
+			}
+		}
+		return peers
+	}
+	// hostPeers returns the IPBlock peers that match a hostNetwork pod:
+	// CNIs see its traffic as coming from (or going to) the node's IP, not
+	// the pod labels. extra is the observed endpoint address, if any.
+	hostPeers := func(p *k8smeta.Pod, extra string) ([]networkingv1.NetworkPolicyPeer, []string) {
+		ips := append([]string{extra, p.IP}, p.IPs...)
+		if n := v.Meta.Nodes[p.Node]; n != nil {
+			ips = append(ips, n.IPs...)
+		}
+		peers := ipPeers(ips...)
+		var allowed []string
+		for _, peer := range peers {
+			allowed = append(allowed, peer.IPBlock.CIDR)
+		}
+		return peers, allowed
+	}
 	// peersFor returns the peers that allow traffic with ep on port (for a
 	// Service: its backends on the target port, as policies see the
 	// connection after the Service address is translated).
@@ -108,6 +137,16 @@ func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
 			p := v.Meta.Pods[strings.TrimPrefix(ep.ID, "pod:")]
 			if p == nil {
 				return nil, intstr.IntOrString{}, false
+			}
+			if p.HostNetwork {
+				peers, allowed := hostPeers(p, ep.IP)
+				if len(peers) == 0 {
+					uncovered = append(uncovered, fmt.Sprintf("pod/%s/%s (hostNetwork, no node address)", p.Namespace, p.Name))
+					return nil, intstr.IntOrString{}, false
+				}
+				notes = append(notes, fmt.Sprintf("pod/%s/%s is hostNetwork: traffic uses %s, not a podSelector",
+					p.Namespace, p.Name, strings.Join(allowed, ", ")))
+				return peers, intstr.FromInt32(int32(port)), true
 			}
 			selector := stableLabels(v.Meta, p)
 			if len(selector) == 0 {
@@ -157,10 +196,30 @@ func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
 				notes = append(notes, fmt.Sprintf("svc/%s/%s = the API server endpoints %s", s.Namespace, s.Name, strings.Join(v.Meta.APIServerIPs, ", ")))
 				return peers, target, true
 			}
-			return []networkingv1.NetworkPolicyPeer{{
-				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": s.Namespace}},
-				PodSelector:       &metav1.LabelSelector{MatchLabels: s.Selector},
-			}}, target, true
+			var peers []networkingv1.NetworkPolicyPeer
+			normal, host := false, false
+			for _, p := range v.Meta.PodsOfService(s) {
+				if !p.HostNetwork {
+					normal = true
+					continue
+				}
+				host = true
+				hp, allowed := hostPeers(p, "")
+				if len(hp) == 0 {
+					uncovered = append(uncovered, fmt.Sprintf("svc/%s/%s: hostNetwork backend pod/%s has no node address", s.Namespace, s.Name, p.Name))
+					return nil, intstr.IntOrString{}, false
+				}
+				peers = append(peers, hp...)
+				notes = append(notes, fmt.Sprintf("svc/%s/%s selects hostNetwork pod/%s: traffic uses %s",
+					s.Namespace, s.Name, p.Name, strings.Join(allowed, ", ")))
+			}
+			if normal || !host {
+				peers = append(peers, networkingv1.NetworkPolicyPeer{
+					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": s.Namespace}},
+					PodSelector:       &metav1.LabelSelector{MatchLabels: s.Selector},
+				})
+			}
+			return peers, target, true
 		case KindExternal, KindNode, KindUnknown, KindHost:
 			p, ok := ipPeer(ep.IP)
 			if !ok {
@@ -186,8 +245,19 @@ func SuggestNetworkPolicy(v *View, ns, workload string) (string, error) {
 			continue // a pod talking to itself over loopback: never subject to policy
 		}
 		if ids[e.Server.ID] {
-			if e.Client.Kind == KindHost || e.Client.Kind == KindLocal {
-				continue // kubelet probes / node-local traffic are always allowed
+			if e.Client.Kind == KindLocal {
+				continue // loopback never leaves the network namespace
+			}
+			serverNode := e.Server.Node
+			if serverNode == "" {
+				if uid, ok := strings.CutPrefix(e.Server.ID, "pod:"); ok {
+					if p := v.Meta.Pods[uid]; p != nil {
+						serverNode = p.Node
+					}
+				}
+			}
+			if e.Client.Kind == KindHost && e.Client.Node != "" && e.Client.Node == serverNode {
+				continue // the node's own kubelet probes / host traffic is always allowed
 			}
 			peers, port, _ := peersFor(e.Client, e.Port)
 			for _, peer := range peers {

@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,6 +74,9 @@ func TestSLOBurn(t *testing.T) {
 	fs := SLOFindings(st)
 	if len(fs) != 1 || fs[0].Severity != SevCrit {
 		t.Fatalf("findings: %+v", fs)
+	}
+	if len(fs[0].Subjects) != 4 {
+		t.Fatalf("SLO finding subjects = %v, want 4 pods", fs[0].Subjects)
 	}
 	// by Service selector gives the same traffic
 	st = EvaluateSLOs(v, nil, []SLO{{Name: "svc", Service: "shop/api", Availability: 99}})
@@ -245,5 +249,40 @@ func TestMapAndCostByGroup(t *testing.T) {
 	}
 	if team == nil || team.RequestUSD < 20 || team.EgressUSD <= 0 {
 		t.Fatalf("groups: %+v", groups)
+	}
+}
+
+// A mostly sleeping pod can have a high runnable-wait share while its
+// absolute run-queue latency is negligible; that is not a degraded control
+// plane component (idle CoreDNS reported "waits for CPU 34%" with 200us p99).
+func TestControlPlaneIgnoresTinyRunQueueWait(t *testing.T) {
+	meta := &k8smeta.Meta{Pods: map[string]*k8smeta.Pod{
+		"dns": {UID: "dns", Namespace: "kube-system", Name: "coredns-1", Node: "n1", Labels: map[string]string{"k8s-app": "kube-dns"}, Phase: "Running", Workload: "Deployment/coredns"},
+	}, Nodes: map[string]*k8smeta.Node{}}
+	meta.Index()
+	makeView := func(q uint64) *View {
+		snap := &model.Snapshot{Node: "n1", Entities: map[string]*model.EntityStats{"pod:dns": {ID: "pod:dns",
+			Sched: &model.SchedStats{OnCPUNs: 10e6, OffNs: map[string]uint64{model.StateRunQ: 10e6}, RunQ: hist(q, 100)}}}}
+		return Build([]*model.Snapshot{snap}, meta, Options{})
+	}
+	low := makeView(239)
+	if cp := ControlPlane(low); len(cp) != 1 || len(cp[0].Problems) != 0 {
+		t.Fatalf("tiny run queue flagged: %+v", cp)
+	}
+	for _, f := range Doctor(low, nil) {
+		if f.Rule == "control-plane" {
+			t.Fatalf("control-plane finding for negligible wait: %+v", f)
+		}
+	}
+	high := makeView(30_000)
+	if cp := ControlPlane(high); len(cp) != 1 || len(cp[0].Problems) == 0 {
+		t.Fatalf("real run queue wait not flagged: %+v", cp)
+	}
+}
+
+func TestOutlierZeroMedianFactor(t *testing.T) {
+	o := Outlier{Value: 0.95, Median: 0, Unit: "ratio"}
+	if f := o.Factor(); !math.IsInf(f, 1) || o.FactorString() != "∞" {
+		t.Fatalf("factor=%v string=%q", f, o.FactorString())
 	}
 }

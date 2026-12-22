@@ -262,8 +262,56 @@ func Build(snaps []*model.Snapshot, meta *k8smeta.Meta, opts Options) *View {
 	sort.Slice(v.Crashes, func(i, j int) bool { return v.Crashes[i].Time.After(v.Crashes[j].Time) })
 	sort.Slice(v.Drops, func(i, j int) bool { return v.Drops[i].Count > v.Drops[j].Count })
 
+	v.disambiguateHostEndpoints()
 	v.buildEdges(listeners)
 	return v
+}
+
+// disambiguateHostEndpoints gives host cgroups that share a basename
+// (e.g. /init.scope and /user.slice/user-1000.slice/user@1000.service/
+// init.scope) distinct display names by prefixing parent path components.
+func (v *View) disambiguateHostEndpoints() {
+	var ids []string
+	for id, e := range v.Entities {
+		if e.Endpoint.Kind == KindHost {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	used := map[string]bool{}
+	for _, id := range ids {
+		e := v.Entities[id]
+		base := e.Endpoint.Name
+		if !used[base] {
+			used[base] = true
+			continue
+		}
+		cpath := strings.TrimPrefix(e.Endpoint.ID, "host:")
+		if e.Endpoint.Node != "" {
+			cpath = strings.TrimSuffix(cpath, "@"+e.Endpoint.Node)
+		}
+		cpath = strings.Trim(cpath, "/")
+		name := base
+		comps := strings.Split(cpath, "/")
+		for i := len(comps) - 2; i >= 0; i-- {
+			parent := comps[i]
+			for _, suf := range []string{".service", ".scope", ".slice"} {
+				parent = strings.TrimSuffix(parent, suf)
+			}
+			if parent == "" {
+				continue
+			}
+			name = parent + "/" + name
+			if !used[name] {
+				break
+			}
+		}
+		if used[name] {
+			name = cpath
+		}
+		used[name] = true
+		e.Endpoint.Name = name
+	}
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
@@ -475,7 +523,19 @@ func (v *View) buildEdges(listeners map[string]string) {
 		if a.Stats.Connects+a.Stats.RTT.Count != b.Stats.Connects+b.Stats.RTT.Count {
 			return a.Stats.Connects+a.Stats.RTT.Count > b.Stats.Connects+b.Stats.RTT.Count
 		}
-		return a.Client.Display()+a.Server.Display() < b.Client.Display()+b.Server.Display()
+		if a.Client.Display() != b.Client.Display() {
+			return a.Client.Display() < b.Client.Display()
+		}
+		if a.Server.Display() != b.Server.Display() {
+			return a.Server.Display() < b.Server.Display()
+		}
+		if a.Port != b.Port {
+			return a.Port < b.Port
+		}
+		if a.Client.ID != b.Client.ID {
+			return a.Client.ID < b.Client.ID
+		}
+		return a.Server.ID < b.Server.ID
 	})
 }
 

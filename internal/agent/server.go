@@ -69,8 +69,11 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("/v1/counters", api(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		secs, _ := strconv.Atoi(q.Get("seconds"))
-		if secs <= 0 || secs > 60 {
+		if secs <= 0 {
 			secs = 5
+		}
+		if secs > 60 {
+			secs = 60
 		}
 		c, err := a.Counters(r.Context(), q.Get("entity"), time.Duration(secs)*time.Second)
 		if err != nil {

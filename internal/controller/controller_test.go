@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,9 @@ import (
 	dynfake "k8s.io/client-go/dynamic/fake"
 
 	"github.com/galq5/kubecapybara/internal/analysis"
+	"github.com/galq5/kubecapybara/internal/client"
+	"github.com/galq5/kubecapybara/internal/k8smeta"
+	"github.com/galq5/kubecapybara/internal/model"
 )
 
 type capture struct {
@@ -208,4 +212,76 @@ func TestWebhook(t *testing.T) {
 	if err := (&Webhook{URL: fail.URL}).Notify(context.Background(), n); err == nil {
 		t.Fatal("want error on 500")
 	}
+}
+
+type startupSource struct {
+	client.Source
+	calls int
+	ready chan struct{}
+}
+
+func (s *startupSource) Snapshots(_ context.Context, from, to time.Time, _ bool) ([]*model.Snapshot, []error) {
+	s.calls++
+	if s.calls <= 2 {
+		return nil, []error{errors.New("no running agents in namespace \"capybara\"")}
+	}
+	if s.calls == 3 {
+		close(s.ready)
+	}
+	return []*model.Snapshot{{Node: "n1", From: from, To: to, Entities: map[string]*model.EntityStats{}}}, nil
+}
+func (*startupSource) Meta(context.Context) (*k8smeta.Meta, error) {
+	return &k8smeta.Meta{Pods: map[string]*k8smeta.Pod{}, Nodes: map[string]*k8smeta.Node{}}, nil
+}
+
+// A controller pod starting during a Helm upgrade must retry hub/agent
+// startup quietly instead of logging "no running agents" warnings.
+func TestRunStartupWaitsQuietly(t *testing.T) {
+	c, _, _, _ := newTest(t)
+	src := &startupSource{ready: make(chan struct{})}
+	c.src = src
+	c.cfg.Interval = time.Hour
+	c.cfg.Window = time.Minute
+	var buf syncBuffer
+	c.log = slog.New(slog.NewTextHandler(&buf, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	select {
+	case <-src.ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("controller did not become ready")
+	}
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("controller did not stop")
+	}
+	if src.calls < 3 {
+		t.Fatalf("calls %d", src.calls)
+	}
+	if got := buf.String(); strings.Contains(got, "level=WARN") || strings.Contains(got, "no running agents") {
+		t.Fatalf("startup logged warnings: %s", got)
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

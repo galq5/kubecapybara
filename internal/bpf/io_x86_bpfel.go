@@ -36,6 +36,17 @@ type IoCgIo struct {
 	}
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	IoMapBios          = "bios"
+	IoMapIoStats       = "io_stats"
+	IoMapZeroIo        = "zero_io"
+	IoProgOnBioQueue   = "on_bio_queue"
+	IoProgOnRqComplete = "on_rq_complete"
+)
+
 // LoadIo returns the embedded CollectionSpec for Io.
 func LoadIo() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_IoBytes)
@@ -56,7 +67,7 @@ func LoadIo() (*ebpf.CollectionSpec, error) {
 //	*IoMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadIoObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadIoObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadIo()
 	if err != nil {
 		return err

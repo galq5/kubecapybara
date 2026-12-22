@@ -71,7 +71,6 @@ type Resolver struct {
 	byID     map[uint64]*Info
 	unknown  map[uint64]time.Time // ids a rescan did not find (deleted cgroups)
 	lastScan time.Time
-	minScan  time.Duration
 }
 
 // negativeTTL is how long an id that a rescan did not find is not rescanned
@@ -106,7 +105,7 @@ func DetectRoot(prefix string) (string, error) {
 
 // NewResolver creates a resolver rooted at the cgroup2 mount point.
 func NewResolver(root string) *Resolver {
-	r := &Resolver{root: root, byID: map[uint64]*Info{}, unknown: map[uint64]time.Time{}, minScan: 2 * time.Second}
+	r := &Resolver{root: root, byID: map[uint64]*Info{}, unknown: map[uint64]time.Time{}}
 	r.Scan()
 	return r
 }
@@ -166,13 +165,17 @@ func (r *Resolver) Scan() {
 func (r *Resolver) Lookup(id uint64) *Info {
 	r.mu.RLock()
 	info, ok := r.byID[id]
-	last := r.lastScan
 	missAt, missed := r.unknown[id]
 	r.mu.RUnlock()
 	if ok {
 		return info
 	}
-	if id != 0 && time.Since(last) > r.minScan && (!missed || time.Since(missAt) > negativeTTL) {
+	// A cgroup that was not in the last scan may have been created a moment
+	// ago (a pod starting while the agent starts). Rescan immediately the
+	// first time an id is missed; only failed lookups are negatively cached.
+	// The old minScan throttle here attributed brand-new listeners/execs to
+	// "cg:<id>" and dropped their pod metadata.
+	if id != 0 && (!missed || time.Since(missAt) > negativeTTL) {
 		r.Scan()
 		r.mu.Lock()
 		info, ok = r.byID[id]

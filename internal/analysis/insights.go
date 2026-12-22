@@ -139,7 +139,12 @@ func Rightsize(v *View, price Pricing) []RightsizeRow {
 		}
 		out = append(out, r)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].MonthlyUSD > out[j].MonthlyUSD })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MonthlyUSD != out[j].MonthlyUSD {
+			return out[i].MonthlyUSD > out[j].MonthlyUSD
+		}
+		return out[i].Workload < out[j].Workload
+	})
 	return out
 }
 
@@ -228,7 +233,12 @@ func OOMRisks(v *View) []OOMRisk {
 		}
 		out = append(out, OOMRisk{Endpoint: ep, Current: last.MemCurrent, Limit: last.MemMax, BytesPerSec: slope, ETA: eta, R2: r2})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ETA < out[j].ETA })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ETA != out[j].ETA {
+			return out[i].ETA < out[j].ETA
+		}
+		return out[i].Endpoint.ID < out[j].Endpoint.ID
+	})
 	return out
 }
 
@@ -411,6 +421,46 @@ type ServiceBalance struct {
 // minBalanceBytes is the traffic needed to judge byte-based balance.
 const minBalanceBytes = 1 << 20
 
+// servicePorts returns the backend (post-DNAT) ports a Service targets on p.
+// Named targetPorts are resolved against the pod's containerPort names.
+func servicePorts(s *k8smeta.Service, p *k8smeta.Pod) map[uint16]bool {
+	ports := map[uint16]bool{}
+	var declared []uint16
+	for _, c := range p.Containers {
+		for _, n := range c.Ports {
+			if n > 0 && n <= 65535 {
+				declared = append(declared, uint16(n))
+			}
+		}
+	}
+	for _, sp := range s.Ports {
+		if sp.Port > 0 && sp.Port <= 65535 {
+			ports[uint16(sp.Port)] = true
+		}
+		if sp.TargetPort == "" {
+			if sp.Port > 0 && sp.Port <= 65535 {
+				ports[uint16(sp.Port)] = true
+			}
+			continue
+		}
+		if n, err := strconv.Atoi(sp.TargetPort); err == nil {
+			if n > 0 && n <= 65535 {
+				ports[uint16(n)] = true
+			}
+			continue
+		}
+		if n, ok := p.ContainerPort(sp.TargetPort); ok {
+			ports[n] = true
+			continue
+		}
+		// Old saved metadata has no port names: one declared port is unambiguous.
+		if len(declared) == 1 {
+			ports[declared[0]] = true
+		}
+	}
+	return ports
+}
+
 // ServiceBalances measures the distribution of server-side traffic over
 // the ready backends of each Service with at least two backends.
 func ServiceBalances(v *View) []ServiceBalance {
@@ -420,19 +470,13 @@ func ServiceBalances(v *View) []ServiceBalance {
 		if len(pods) < 2 {
 			continue
 		}
-		ports := map[uint16]bool{}
-		for _, sp := range s.Ports {
-			if n, err := strconv.Atoi(sp.TargetPort); err == nil {
-				ports[uint16(n)] = true
-			}
-			ports[uint16(sp.Port)] = true
-		}
 		sb := ServiceBalance{Service: s.Namespace + "/" + s.Name}
 		var conns, bytes uint64
 		for _, p := range pods {
 			if p.Phase != "Running" || p.Deleting {
 				continue
 			}
+			ports := servicePorts(s, p)
 			bs := BackendShare{Pod: v.podEndpoint(p), Ready: p.Conditions["Ready"] != (time.Time{})}
 			_, in := v.EdgesOf("pod:" + p.UID)
 			for _, e := range in {
@@ -469,10 +513,20 @@ func ServiceBalances(v *View) []ServiceBalance {
 			maxShare = math.Max(maxShare, b.Share)
 		}
 		sb.Imbalance = maxShare * float64(len(sb.Backends))
-		sort.Slice(sb.Backends, func(i, j int) bool { return sb.Backends[i].Share > sb.Backends[j].Share })
+		sort.Slice(sb.Backends, func(i, j int) bool {
+			if sb.Backends[i].Share != sb.Backends[j].Share {
+				return sb.Backends[i].Share > sb.Backends[j].Share
+			}
+			return sb.Backends[i].Pod.ID < sb.Backends[j].Pod.ID
+		})
 		out = append(out, sb)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Imbalance > out[j].Imbalance })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Imbalance != out[j].Imbalance {
+			return out[i].Imbalance > out[j].Imbalance
+		}
+		return out[i].Service < out[j].Service
+	})
 	return out
 }
 

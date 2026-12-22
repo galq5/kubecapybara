@@ -3,6 +3,7 @@ package model
 import (
 	"strconv"
 	"testing"
+	"time"
 )
 
 // Collectors bound cardinality per collection interval; merging many
@@ -38,5 +39,16 @@ func TestMergeBoundsHTTPRoutesAndDNSNames(t *testing.T) {
 	}
 	if len(agg.DNS.Names) > MaxDNSNames+1 || timeouts != 5*MaxDNSNames {
 		t.Fatalf("%d names, %d timeouts", len(agg.DNS.Names), timeouts)
+	}
+}
+
+// NetRxTopShare/NetRxCPU are gauges: a newer sample with no NET_RX share
+// must clear the old one instead of leaving the busiest CPU stuck forever.
+func TestNodeStatsMergeClearsOldNetRxGauge(t *testing.T) {
+	t0 := time.Now()
+	n := NodeStats{SampledAt: t0, CPUs: 4, NetRxTopShare: 0.9, NetRxCPU: 2}
+	n.Merge(NodeStats{SampledAt: t0.Add(time.Second), CPUs: 4})
+	if n.NetRxTopShare != 0 || n.NetRxCPU != 0 {
+		t.Fatalf("stale NET_RX gauge kept: %.2f cpu %d", n.NetRxTopShare, n.NetRxCPU)
 	}
 }

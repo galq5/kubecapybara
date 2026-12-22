@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -61,22 +62,23 @@ type Pod struct {
 
 // Container is the subset of a container (spec + status) we need.
 type Container struct {
-	Name            string    `json:"name"`
-	ID              string    `json:"id,omitempty"`
-	Image           string    `json:"image,omitempty"`
-	Ports           []int32   `json:"ports,omitempty"`
-	Ready           bool      `json:"ready"`
-	Restarts        int32     `json:"restarts"`
-	State           string    `json:"state,omitempty"`
-	StateReason     string    `json:"stateReason,omitempty"`
-	StartedAt       time.Time `json:"startedAt,omitempty"`
-	LastReason      string    `json:"lastReason,omitempty"`
-	LastExitCode    int32     `json:"lastExitCode,omitempty"`
-	LastFinished    time.Time `json:"lastFinished,omitempty"`
-	MemLimit        int64     `json:"memLimit,omitempty"`
-	CPULimitMilli   int64     `json:"cpuLimitMilli,omitempty"`
-	MemRequest      int64     `json:"memRequest,omitempty"`
-	CPURequestMilli int64     `json:"cpuRequestMilli,omitempty"`
+	Name            string           `json:"name"`
+	ID              string           `json:"id,omitempty"`
+	Image           string           `json:"image,omitempty"`
+	Ports           []int32          `json:"ports,omitempty"`
+	PortNames       map[string]int32 `json:"portNames,omitempty"` // containerPort name -> number
+	Ready           bool             `json:"ready"`
+	Restarts        int32            `json:"restarts"`
+	State           string           `json:"state,omitempty"`
+	StateReason     string           `json:"stateReason,omitempty"`
+	StartedAt       time.Time        `json:"startedAt,omitempty"`
+	LastReason      string           `json:"lastReason,omitempty"`
+	LastExitCode    int32            `json:"lastExitCode,omitempty"`
+	LastFinished    time.Time        `json:"lastFinished,omitempty"`
+	MemLimit        int64            `json:"memLimit,omitempty"`
+	CPULimitMilli   int64            `json:"cpuLimitMilli,omitempty"`
+	MemRequest      int64            `json:"memRequest,omitempty"`
+	CPURequestMilli int64            `json:"cpuRequestMilli,omitempty"`
 	// Init is an init container that runs to completion before the
 	// others start. A native sidecar (an init container with restartPolicy
 	// Always) runs alongside them for the life of the pod: Sidecar, not Init.
@@ -231,7 +233,11 @@ func FromObjects(o Objects, clusterDomain string) *Meta {
 			}
 		}
 		for _, p := range s.Spec.Ports {
-			svc.Ports = append(svc.Ports, ServicePort{Name: p.Name, Port: p.Port, TargetPort: p.TargetPort.String(), Protocol: string(p.Protocol)})
+			target := p.TargetPort.String()
+			if p.TargetPort.Type == intstr.Int && p.TargetPort.IntVal == 0 && p.TargetPort.StrVal == "" {
+				target = fmt.Sprint(p.Port)
+			}
+			svc.Ports = append(svc.Ports, ServicePort{Name: p.Name, Port: p.Port, TargetPort: target, Protocol: string(p.Protocol)})
 		}
 		m.Services = append(m.Services, svc)
 	}
@@ -340,6 +346,12 @@ func convertPod(p *corev1.Pod) *Pod {
 		ct := Container{Name: c.Name, Image: c.Image, Init: init && !sidecar, Sidecar: sidecar}
 		for _, port := range c.Ports {
 			ct.Ports = append(ct.Ports, port.ContainerPort)
+			if port.Name != "" {
+				if ct.PortNames == nil {
+					ct.PortNames = map[string]int32{}
+				}
+				ct.PortNames[port.Name] = port.ContainerPort
+			}
 		}
 		if q, ok := c.Resources.Limits[corev1.ResourceMemory]; ok {
 			ct.MemLimit = q.Value()
@@ -482,6 +494,16 @@ func LoadPodEvents(ctx context.Context, cs kubernetes.Interface, ns, uid string)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].First.Before(out[j].First) })
 	return out, nil
+}
+
+// ContainerPort resolves a named containerPort of the pod.
+func (p *Pod) ContainerPort(name string) (uint16, bool) {
+	for _, c := range p.Containers {
+		if n, ok := c.PortNames[name]; ok && n > 0 && n <= 65535 {
+			return uint16(n), true
+		}
+	}
+	return 0, false
 }
 
 // Requests sums the CPU (millicores) and memory requests and limits of

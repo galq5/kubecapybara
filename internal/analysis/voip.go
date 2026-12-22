@@ -60,6 +60,9 @@ func VoIP(v *View) []VoIPRow {
 					r.Codes[c] += n
 				}
 				total, ok := m.Finals()
+				// 401/407 are digest-auth challenges: the call attempt is
+				// the authenticated INVITE that follows, not the challenge.
+				total -= min(total, m.Codes["401"]+m.Codes["407"])
 				r.Attempts += total + m.Timeouts
 				r.Answered += ok
 				r.Failed += m.Timeouts
@@ -146,11 +149,11 @@ const (
 
 func ruleVoIP(v *View) []Finding {
 	var (
-		out                                 []Finding
-		fail, slow, retrans, loss, one, jit []string
-		failSubj, lossSubj, oneSubj, jitSub []string
-		failScore, lossScore                float64
-		lossSev                             = SevWarn
+		out                                                        []Finding
+		fail, slow, retrans, loss, one, jit                        []string
+		failSubj, slowSubj, retransSubj, lossSubj, oneSubj, jitSub []string
+		failScore, lossScore                                       float64
+		lossSev                                                    = SevWarn
 	)
 	for _, r := range VoIP(v) {
 		name := r.Endpoint.Display()
@@ -162,9 +165,11 @@ func ruleVoIP(v *View) []Finding {
 		}
 		if r.Ringing.Count >= 5 && r.Ringing.P50() > sipPDDWarn {
 			slow = append(slow, fmt.Sprintf("%s: post-dial delay p50 %s (INVITE → ringing)", name, Dur(r.Ringing.P50())))
+			slowSubj = append(slowSubj, r.Entity)
 		}
 		if r.Requests >= 20 && float64(r.Retrans) >= 0.05*float64(r.Requests) {
 			retrans = append(retrans, fmt.Sprintf("%s: %d of %d SIP requests retransmitted", name, r.Retrans, r.Requests))
+			retransSubj = append(retransSubj, r.Entity)
 		}
 		rtp := r.RTP
 		if rtp == nil {
@@ -182,8 +187,8 @@ func ruleVoIP(v *View) []Finding {
 				lossSev = SevCrit
 			}
 		}
-		if rtp.Jitter.Count >= 5 && rtp.Jitter.P90() >= v.th("rtp-jitter-ms")*1e3 {
-			line := fmt.Sprintf("%s: RTP jitter p90 %s, max %s", name, Dur(rtp.Jitter.P90()), Dur(float64(rtp.JitterMaxUs)))
+		if j90 := rtp.JitterP90(); rtp.Jitter.Count >= 5 && j90 >= v.th("rtp-jitter-ms")*1e3 {
+			line := fmt.Sprintf("%s: RTP jitter p90 %s, max %s", name, Dur(j90), Dur(float64(rtp.JitterMaxUs)))
 			if r.CPUWait >= 0.05 {
 				line += fmt.Sprintf("; the pod also waits %s for CPU per 1s on CPU", Dur(r.CPUWait*1e6))
 			}
@@ -208,11 +213,11 @@ func ruleVoIP(v *View) []Finding {
 	}
 	if len(slow) > 0 {
 		out = append(out, Finding{Severity: SevWarn, Category: "voip", Rule: "sip-slow-setup", Title: "slow call setup (long post-dial delay)",
-			Detail: slow, Hint: "check DNS (NAPTR/SRV lookups), database lookups in the dialplan and the upstream carrier's own latency"})
+			Detail: slow, Subjects: slowSubj, Hint: "check DNS (NAPTR/SRV lookups), database lookups in the dialplan and the upstream carrier's own latency"})
 	}
 	if len(retrans) > 0 {
 		out = append(out, Finding{Severity: SevWarn, Category: "voip", Rule: "sip-retransmissions", Title: "SIP retransmissions (requests not answered in time)",
-			Detail: retrans, Hint: "packet loss on the signalling path or a peer too slow to answer within 500ms (T1); compare with network drops and CPU wait"})
+			Detail: retrans, Subjects: retransSubj, Hint: "packet loss on the signalling path or a peer too slow to answer within 500ms (T1); compare with network drops and CPU wait"})
 	}
 	if len(loss) > 0 {
 		out = append(out, Finding{Severity: lossSev, Category: "voip", Rule: "rtp-loss", Title: "RTP packet loss (audible above ~1%)",

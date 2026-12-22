@@ -160,8 +160,13 @@ static __always_inline __u32 classify_syscall(long nr)
 
 static __always_inline long task_syscall_nr(struct task_struct *t)
 {
-	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(t);
+	struct pt_regs *regs;
 
+	/* bpf_task_pt_regs() exists since Linux 5.15; older kernels cannot
+	 * classify off-CPU syscall waits (they fall back to "other"). */
+	if (!bpf_core_enum_value_exists(enum bpf_func_id, BPF_FUNC_task_pt_regs))
+		return -1;
+	regs = (struct pt_regs *)bpf_task_pt_regs(t);
 	if (!regs)
 		return -1;
 #if defined(__TARGET_ARCH_x86)

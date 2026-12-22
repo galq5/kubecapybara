@@ -5,6 +5,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestWorkloadOfJobs(t *testing.T) {
@@ -40,5 +41,32 @@ func TestNativeSidecarsCountInRequests(t *testing.T) {
 	}
 	if c := p.Containers; !c[0].Init || c[1].Init || !c[1].Sidecar || c[2].Init || c[2].Sidecar {
 		t.Errorf("container kinds: %+v", c)
+	}
+}
+
+// Named containerPorts are kept so named Service targetPorts can be resolved.
+func TestConvertPodKeepsNamedPorts(t *testing.T) {
+	p := convertPod(&corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app",
+		Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}}}}})
+	if n, ok := p.ContainerPort("http"); !ok || n != 8080 {
+		t.Fatalf("named port http = %d %v, want 8080", n, ok)
+	}
+	if _, ok := p.ContainerPort("missing"); ok {
+		t.Fatal("unknown port name resolved")
+	}
+}
+
+// An unset TargetPort means the Service port itself (normally API-server
+// defaulted, but manifests and tests may leave the zero value).
+func TestServiceDefaultTargetPort(t *testing.T) {
+	m := FromObjects(Objects{Services: []*corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "web"},
+		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8080}}},
+	}}}, "")
+	if len(m.Services) != 1 || len(m.Services[0].Ports) != 1 {
+		t.Fatalf("services: %+v", m.Services)
+	}
+	if got := m.Services[0].Ports[0].TargetPort; got != "8080" {
+		t.Fatalf("default TargetPort = %q, want 8080", got)
 	}
 }

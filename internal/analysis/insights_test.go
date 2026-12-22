@@ -253,3 +253,89 @@ func TestOOMRiskSlowTrendDoesNotOverflow(t *testing.T) {
 		}
 	}
 }
+
+// A Service with a named targetPort forwards to the backend's containerPort;
+// the backend server-side edge is on that numbered port, not the Service
+// port or a TargetPort string we can parse.
+func TestServiceBalanceNamedTargetPort(t *testing.T) {
+	snaps, meta := fixture(t)
+	meta.Services[0].Ports[0].TargetPort = "http"
+	for _, uid := range []string{"pay-old", "pay-new"} {
+		meta.Pods[uid].Containers[0].PortNames = map[string]int32{"http": 8080}
+	}
+	snaps[1].Pairs[0].Connects = 900
+	snaps[1].Pairs[1].Connects = 100
+	v := Build(snaps, meta, Options{})
+	sbs := ServiceBalances(v)
+	if len(sbs) != 1 || sbs[0].Imbalance < 1.8 || sbs[0].Backends[0].Pod.Name != "payments-old" {
+		t.Fatalf("named targetPort not analysed: %+v", sbs)
+	}
+}
+
+// The node-network rule must not fire on rx_dropped/tx_dropped alone:
+// unhandled protocols such as LLDP are counted there on normal networks.
+func TestNodeNetworkIgnoresHarmlessNICDrops(t *testing.T) {
+	now := time.Now()
+	meta := &k8smeta.Meta{Pods: map[string]*k8smeta.Pod{}, Nodes: map[string]*k8smeta.Node{}}
+	meta.Index()
+	snap := &model.Snapshot{Node: "n1", From: now.Add(-time.Minute), To: now,
+		NodeStats: model.NodeStats{NICs: map[string]*model.NICStats{"eth0": {RxDropped: 1234, TxDropped: 56}}}}
+	v := Build([]*model.Snapshot{snap}, meta, Options{})
+	if fs := ruleNodeNetwork(v); len(fs) != 0 {
+		t.Fatalf("harmless NIC drops flagged: %+v", fs)
+	}
+	// real ring errors still fire
+	snap2 := &model.Snapshot{Node: "n1", From: now.Add(-time.Minute), To: now,
+		NodeStats: model.NodeStats{NICs: map[string]*model.NICStats{"eth0": {RxMissed: 7}}}}
+	v = Build([]*model.Snapshot{snap2}, meta, Options{})
+	if fs := ruleNodeNetwork(v); len(fs) != 1 {
+		t.Fatalf("NIC ring misses not reported: %+v", fs)
+	}
+}
+
+// A flow observed on both ends credits both endpoints with its bytes, and
+// each node reports the retransmits its own socket saw.
+func TestNodeReportsBothEndpoints(t *testing.T) {
+	now := time.Now()
+	m := &k8smeta.Meta{
+		Pods: map[string]*k8smeta.Pod{
+			"c": {UID: "c", Namespace: "ns", Name: "client", Node: "n1", IP: "10.0.0.1", Workload: "Deployment/client", Phase: "Running"},
+			"s": {UID: "s", Namespace: "ns", Name: "server", Node: "n2", IP: "10.0.0.2", Workload: "Deployment/server", Phase: "Running"},
+		},
+		Nodes: map[string]*k8smeta.Node{"n1": {Name: "n1"}, "n2": {Name: "n2"}},
+	}
+	m.Index()
+	ent := func(id string) *model.EntityStats {
+		return &model.EntityStats{ID: id, Sched: &model.SchedStats{OnCPUNs: 1e9}}
+	}
+	s1 := &model.Snapshot{Node: "n1", From: now.Add(-time.Minute), To: now,
+		Entities: map[string]*model.EntityStats{"pod:c": ent("pod:c")},
+		Pairs: []*model.Pair{{Client: "10.0.0.1", Server: "10.0.0.2", Port: 80, Side: "client", Owner: "pod:c",
+			BytesTx: 1000, BytesRx: 500, Retrans: 5}}}
+	s2 := &model.Snapshot{Node: "n2", From: now.Add(-time.Minute), To: now,
+		Entities: map[string]*model.EntityStats{"pod:s": ent("pod:s")},
+		Pairs: []*model.Pair{{Client: "10.0.0.1", Server: "10.0.0.2", Port: 80, Side: "server", Owner: "pod:s",
+			BytesTx: 400, BytesRx: 300, Retrans: 7}}}
+	v := Build([]*model.Snapshot{s1, s2}, m, Options{})
+	if len(v.Edges) != 1 || v.Edges[0].Side != "both" {
+		t.Fatalf("expected one edge observed on both sides: %+v", v.Edges)
+	}
+	reps := map[string]NodeReport{}
+	for _, r := range NodeReports(v) {
+		reps[r.Node.Name] = r
+	}
+	for _, tc := range []struct {
+		node     string
+		retrans  uint64
+		netBytes uint64
+	}{{"n1", 5, 1500}, {"n2", 7, 1500}} {
+		r := reps[tc.node]
+		if len(r.Entities) != 1 {
+			t.Fatalf("%s entities: %+v", tc.node, r.Entities)
+		}
+		e := r.Entities[0]
+		if r.Retrans != tc.retrans || e.NetBytes != tc.netBytes {
+			t.Errorf("%s: retrans=%d netBytes=%d, want %d/%d", tc.node, r.Retrans, e.NetBytes, tc.retrans, tc.netBytes)
+		}
+	}
+}

@@ -106,6 +106,21 @@ func fixture(t *testing.T) ([]*model.Snapshot, *k8smeta.Meta) {
 	return []*model.Snapshot{nodeA, nodeB}, meta
 }
 
+// Findings that name workloads or nodes must carry their subjects so the
+// controller stores them on the right workload instead of cluster-wide.
+func TestDoctorFindingsCarrySubjects(t *testing.T) {
+	snaps, meta := fixture(t)
+	fs := Doctor(Build(snaps, meta, Options{}), nil)
+	if len(fs) == 0 {
+		t.Fatal("fixture produced no findings")
+	}
+	for _, f := range fs {
+		if len(f.Subjects) == 0 {
+			t.Errorf("finding rule %q (%s) has no subjects", f.Rule, f.Title)
+		}
+	}
+}
+
 func TestBuildResolvesServicesPodsAndExternal(t *testing.T) {
 	snaps, meta := fixture(t)
 	v := Build(snaps, meta, Options{})
@@ -265,5 +280,84 @@ func TestStartupPhasesAfterRestart(t *testing.T) {
 		if ph.Duration < 0 {
 			t.Errorf("phase %q is negative: %s", ph.Name, ph.Duration)
 		}
+	}
+}
+
+// Rollout metrics are per pod: a small canary must not hide behind the larger
+// old ReplicaSet's totals, and a larger new revision must not look worse just
+// because it has more pods.
+func TestRolloutComparesPerPodCounts(t *testing.T) {
+	v := &View{From: time.Now().Add(-time.Minute), To: time.Now()}
+	row := func(rows []CompareRow, metric string) CompareRow {
+		for _, r := range rows {
+			if r.Metric == metric {
+				return r
+			}
+		}
+		t.Fatalf("row %q missing: %+v", metric, rows)
+		return CompareRow{}
+	}
+	cases := []struct {
+		metric       string
+		oldM, newM   RolloutMetrics
+		wantEarlyBad bool
+	}{
+		{"restarts", RolloutMetrics{Pods: 9, Restarts: 2}, RolloutMetrics{Pods: 1, Restarts: 1}, true},
+		{"refused connections", RolloutMetrics{Pods: 9, Refused: 18}, RolloutMetrics{Pods: 1, Refused: 5}, true},
+		{"connect timeouts", RolloutMetrics{Pods: 9, Timeouts: 18}, RolloutMetrics{Pods: 1, Timeouts: 5}, true},
+		{"retransmits/s", RolloutMetrics{Pods: 9, Retrans: 90}, RolloutMetrics{Pods: 1, Retrans: 35}, true},
+	}
+	for _, tc := range cases {
+		if r := row(compare(tc.oldM, tc.newM, v), tc.metric); r.Bad != tc.wantEarlyBad {
+			t.Errorf("%s: early canary bad=%v, want %v (%+v)", tc.metric, r.Bad, tc.wantEarlyBad, r)
+		}
+		// late rollout: old is the small group, new the large one
+		oldLate, newLate := RolloutMetrics{Pods: 1}, RolloutMetrics{Pods: 9}
+		switch tc.metric {
+		case "restarts":
+			oldLate.Restarts, newLate.Restarts = 5, 9
+		case "refused connections":
+			oldLate.Refused, newLate.Refused = 5, 18
+		case "connect timeouts":
+			oldLate.Timeouts, newLate.Timeouts = 5, 18
+		case "retransmits/s":
+			oldLate.Retrans, newLate.Retrans = 35, 108
+		}
+		if r := row(compare(oldLate, newLate, v), tc.metric); r.Bad {
+			t.Errorf("%s: larger new revision falsely worse: %+v", tc.metric, r)
+		}
+	}
+	// A larger new ReplicaSet with the same per-pod problem must still flag:
+	// the >20 retransmit floor is a total-count floor, not per pod.
+	old9 := RolloutMetrics{Pods: 9, Retrans: 9}
+	new9 := RolloutMetrics{Pods: 9, Retrans: 36}
+	if r := row(compare(old9, new9, v), "retransmits/s"); !r.Bad {
+		t.Fatalf("per-pod retransmit increase across equal groups not flagged: %+v", r)
+	}
+}
+
+// An older agent recorded a failed startup lookup as both DNSFail and
+// DNSQuery with the same latency: count the wait once.
+func TestStartupFailedDNSCountsLatencyOnce(t *testing.T) {
+	now := time.Now()
+	fields := func() map[string]string {
+		return map[string]string{"name": "db.shop", "rcode": "SERVFAIL", "latencyUs": "150000"}
+	}
+	v := &View{Startups: []StartupView{{
+		Endpoint: Endpoint{ID: "pod:x", Kind: KindPod, Name: "x"},
+		Startup: model.Startup{Entity: "pod:x", Events: []model.Event{
+			{Time: now, Type: model.EvDNSFail, Message: "DNS A db.shop -> SERVFAIL (150ms)", Fields: fields()},
+			{Time: now, Type: model.EvDNSQuery, Message: "DNS A db.shop -> SERVFAIL in 150ms", Fields: fields()},
+		}},
+	}}}
+	rep := Startup(v, &k8smeta.Pod{UID: "x", Name: "x"})
+	var advice string
+	for _, a := range rep.Advice {
+		if strings.Contains(a, "DNS lookup") {
+			advice = a
+		}
+	}
+	if !strings.Contains(advice, "(150ms spent in DNS)") {
+		t.Fatalf("DNS latency counted wrong: %q", advice)
 	}
 }

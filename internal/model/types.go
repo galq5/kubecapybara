@@ -427,8 +427,8 @@ func (s *IOStats) Merge(o *IOStats) {
 // Resources are cgroup filesystem statistics of a pod.
 type Resources struct {
 	// gauges (latest)
-	MemCurrent    uint64    `json:"memCurrent,omitempty"`
-	MemMax        uint64    `json:"memMax,omitempty"` // 0 = unlimited
+	MemCurrent    uint64    `json:"memCurrent,omitempty"` // working set: memory.current - inactive_file
+	MemMax        uint64    `json:"memMax,omitempty"`     // 0 = unlimited
 	CPUQuotaMilli uint64    `json:"cpuQuotaMilli,omitempty"`
 	PSICPU        float64   `json:"psiCpu,omitempty"` // "some" avg10 %
 	PSIMem        float64   `json:"psiMem,omitempty"`
@@ -440,8 +440,8 @@ type Resources struct {
 	Throttled   uint64 `json:"throttled,omitempty"`
 	ThrottledUs uint64 `json:"throttledUs,omitempty"`
 	OOMKills    uint64 `json:"oomKills,omitempty"`
-	WallUs      uint64 `json:"wallUs,omitempty"` // sampling wall time covered by the counters
-	MemPeak     uint64 `json:"memPeak,omitempty"`
+	WallUs      uint64 `json:"wallUs,omitempty"`  // sampling wall time covered by the counters
+	MemPeak     uint64 `json:"memPeak,omitempty"` // highest working set sample
 	// CPUPeakMilli is the highest CPU usage of any collection interval in
 	// the range (max-merged, so minute rollups keep it for hours).
 	CPUPeakMilli float64 `json:"cpuPeakMilli,omitempty"`
@@ -631,6 +631,7 @@ func (n *NodeStats) Merge(o NodeStats) {
 		n.PSICPU = o.PSICPU
 		n.PSIMem = o.PSIMem
 		n.PSIIO = o.PSIIO
+		n.NetRxTopShare, n.NetRxCPU = o.NetRxTopShare, o.NetRxCPU
 		n.SampledAt = o.SampledAt
 	}
 	n.ConntrackInsertFailed += o.ConntrackInsertFailed
@@ -638,9 +639,6 @@ func (n *NodeStats) Merge(o NodeStats) {
 	n.ConntrackEarlyDrop += o.ConntrackEarlyDrop
 	n.SoftnetDropped += o.SoftnetDropped
 	n.SoftnetSqueezed += o.SoftnetSqueezed
-	if o.NetRxTopShare > 0 {
-		n.NetRxTopShare, n.NetRxCPU = o.NetRxTopShare, o.NetRxCPU
-	}
 	for name, s := range o.NICs {
 		if n.NICs == nil {
 			n.NICs = map[string]*NICStats{}
@@ -725,7 +723,7 @@ type Listen struct {
 // ResourceSample is one flight-recorder sample of an entity's resources.
 type ResourceSample struct {
 	Time         time.Time `json:"t"`
-	MemCurrent   uint64    `json:"mem"`
+	MemCurrent   uint64    `json:"mem"` // working set
 	MemMax       uint64    `json:"memMax,omitempty"`
 	CPUMilli     float64   `json:"cpuMilli"`
 	ThrottledPct float64   `json:"throttledPct,omitempty"`

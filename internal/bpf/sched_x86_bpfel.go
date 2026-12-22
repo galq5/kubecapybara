@@ -41,6 +41,23 @@ type SchedTstate struct {
 	Pad  uint32
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	SchedMapCgStats         = "cg_stats"
+	SchedMapCulprits        = "culprits"
+	SchedMapReclaimStart    = "reclaim_start"
+	SchedMapTstates         = "tstates"
+	SchedMapZeroCg          = "zero_cg"
+	SchedProgOnReclaimBegin = "on_reclaim_begin"
+	SchedProgOnReclaimEnd   = "on_reclaim_end"
+	SchedProgOnSwitch       = "on_switch"
+	SchedProgOnWakeup       = "on_wakeup"
+	SchedProgOnWakeupNew    = "on_wakeup_new"
+	SchedVarWindowStartNs   = "window_start_ns"
+)
+
 // LoadSched returns the embedded CollectionSpec for Sched.
 func LoadSched() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_SchedBytes)
@@ -61,7 +78,7 @@ func LoadSched() (*ebpf.CollectionSpec, error) {
 //	*SchedMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadSchedObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadSchedObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadSched()
 	if err != nil {
 		return err

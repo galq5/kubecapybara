@@ -204,7 +204,7 @@ spec:
             - --cluster-name={{ . }}
             {{- end }}
             {{- if .Values.hub.enabled }}
-            - --hub=http://{{ $fullname }}-hub.{{ .Release.Namespace }}.svc:{{ .Values.hub.port }}
+            - --hub=http://{{ $fullname }}-hub.{{ .Release.Namespace }}.svc.{{ .Values.agent.clusterDomain }}.:{{ .Values.hub.port }}
             {{- end }}
             {{- if $c.slos }}
             - --slo-file=/etc/capybara/slos.yaml

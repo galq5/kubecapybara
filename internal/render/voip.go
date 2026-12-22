@@ -72,8 +72,8 @@ func VoIP(w io.Writer, st Style, v *analysis.View, f Filter) {
 		}
 		jp50 := "-"
 		if m.Jitter.Count > 0 {
-			jp50 = analysis.Dur(m.Jitter.P50())
-			if m.Jitter.P50() >= 30e3 {
+			jp50 = analysis.Dur(m.JitterP50())
+			if m.JitterP50() >= 30e3 {
 				jp50 = st.Warn(jp50)
 			}
 		}

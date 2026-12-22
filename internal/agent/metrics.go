@@ -202,7 +202,7 @@ func (m *metrics) observe(w *Window) {
 			m.counter("capybara_tcp_rcvq_drops_total", "Packets dropped because the receive queue was full.", el, float64(n.RcvQueueDrops), now)
 		}
 		if r := e.Res; r != nil {
-			m.gauge("capybara_memory_bytes", "Pod memory.current.", el, float64(r.MemCurrent), now)
+			m.gauge("capybara_memory_bytes", "Pod memory working set (memory.current minus inactive_file).", el, float64(r.MemCurrent), now)
 			m.counter("capybara_cpu_throttled_periods_total", "CFS periods throttled.", el, float64(r.Throttled), now)
 		}
 	}

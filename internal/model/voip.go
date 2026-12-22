@@ -109,6 +109,21 @@ type RTPStats struct {
 	Streams     []*RTPStream `json:"streams,omitempty"` // worst streams
 }
 
+// JitterP50 returns the median jitter sample, capped at the observed maximum:
+// histogram percentiles are bucket upper bounds and would otherwise report a
+// value larger than the maximum sample.
+func (r *RTPStats) JitterP50() float64 { return capJitter(r.Jitter.P50(), r.JitterMaxUs) }
+
+// JitterP90 returns the p90 jitter sample capped at the observed maximum.
+func (r *RTPStats) JitterP90() float64 { return capJitter(r.Jitter.P90(), r.JitterMaxUs) }
+
+func capJitter(p float64, maxUs uint64) float64 {
+	if maxUs > 0 && p > float64(maxUs) {
+		return float64(maxUs)
+	}
+	return p
+}
+
 // RTPStream is the state of one RTP stream.
 type RTPStream struct {
 	SSRC        uint32 `json:"ssrc"`
@@ -188,6 +203,7 @@ func (r *RTPStats) Merge(o *RTPStats) {
 			cur.JitterUs = s.JitterUs // latest
 			cur.JitterMaxUs = max(cur.JitterMaxUs, s.JitterMaxUs)
 			cur.OneWay = s.OneWay
+			cur.Peer, cur.PeerPort, cur.LocalPort, cur.Codec = s.Peer, s.PeerPort, s.LocalPort, s.Codec
 			continue
 		}
 		c := *s

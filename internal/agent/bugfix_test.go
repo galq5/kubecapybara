@@ -358,9 +358,15 @@ func TestPodDeletionIsNotACrash(t *testing.T) {
 	if cr := crashes(); len(cr) != 1 || !strings.Contains(cr[0].Reason, "status 1") {
 		t.Fatalf("crash of a container that was not stopped: %+v", cr)
 	}
-	// a fault, and a SIGKILL from inside the pod (not the runtime)
+	// a fault, and a SIGKILL from inside the pod (not the runtime): only
+	// the exits are crashes; a signal a process handles is not
 	signal(11, other, 2011, "app", other, 2011)
 	signal(9, other, 2012, "runc-lookalike", other, 2013)
+	if cr := crashes(); len(cr) != 1 {
+		t.Fatalf("signals without an exit reported as crashes: %+v", cr)
+	}
+	exit(11, other, 2011)
+	exit(9, other, 2013)
 	if cr := crashes(); len(cr) != 2 || !strings.Contains(cr[1].Reason, "SIGSEGV") || !strings.Contains(cr[1].Reason, "SIGKILL") {
 		t.Fatalf("crashes: %+v", cr)
 	}
@@ -395,5 +401,80 @@ func TestGaugesOfGoneEntitiesExpire(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %s", want)
 		}
+	}
+}
+
+// Pod memory is the working set (memory.current minus reclaimable
+// inactive_file cache), not the raw cgroup memory.current: page cache from
+// reading or writing files must not look like an approaching OOM.
+func TestCgroupfsReportsWorkingSet(t *testing.T) {
+	root := t.TempDir()
+	const uid = "11111111-2222-3333-4444-555555555555"
+	dir := filepath.Join(root, "kubepods", "pod"+uid)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("cgroup.procs", "")
+	write("memory.current", "1000000000\n")
+	write("memory.stat", "anon 200000000\nfile 800000000\ninactive_file 700000000\n")
+	write("memory.max", "1073741824\n")
+	write("memory.peak", "1000000000\n")
+	write("memory.events", "oom_kill 0\n")
+	write("cpu.stat", "usage_usec 1000\nnr_periods 10\nnr_throttled 0\nthrottled_usec 0\n")
+	a := &Agent{resolver: cgroups.NewResolver(root), rec: NewRecorder()}
+	c := &cgroupfsCollector{a: a}
+	if err := c.Start(a); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWindow(time.Time{}, time.Time{})
+	c.Collect(w)
+	e := w.Entities["pod:"+uid]
+	if e == nil || e.Res == nil {
+		t.Fatalf("pod stats missing: %+v", w.Entities)
+	}
+	if e.Res.MemCurrent != 300000000 || e.Res.MemPeak != 300000000 {
+		t.Fatalf("memory current=%d peak=%d, want working set 300000000", e.Res.MemCurrent, e.Res.MemPeak)
+	}
+	if got := e.Res.MemCurrent; got >= e.Res.MemMax*9/10 {
+		t.Fatalf("reclaimable cache made the pod look near its limit: %d/%d", got, e.Res.MemMax)
+	}
+}
+
+func TestParseProcNetListenKeepsInode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tcp")
+	content := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4242 1 0 100 0 0 10 0\n" +
+		"   1: 0100007F:1F91 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 4243 1 0 100 0 0 10 0\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := parseProcNetListen(path)
+	if len(out) != 1 || out[0].Port != 8080 || out[0].Addr != "127.0.0.1" || out[0].inode != 4242 {
+		t.Fatalf("parsed %+v", out)
+	}
+}
+
+func TestSocketOwnerComms(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "321", "fd")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "321", "comm"), []byte("myserver\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[9876]", filepath.Join(dir, "3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/var/log/x", filepath.Join(dir, "4")); err != nil {
+		t.Fatal(err)
+	}
+	if got := socketOwnerComms(root)[9876]; got != "myserver" {
+		t.Fatalf("owner = %q", got)
 	}
 }

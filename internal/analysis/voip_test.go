@@ -92,3 +92,42 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+// 401/407 are digest-auth challenges inside one call attempt, not separate
+// failed attempts: answering every challenged call must yield 100% ASR.
+func TestVoIPAuthChallengeDoesNotHalveASR(t *testing.T) {
+	sip := &model.SIPStats{}
+	inv := sip.Method("uac", "INVITE")
+	inv.Requests = 20
+	inv.Codes = map[string]uint64{"401": 10, "200": 10}
+	rows := VoIP(voipView(sip, nil, 0))
+	if len(rows) != 1 {
+		t.Fatalf("rows %d", len(rows))
+	}
+	r := rows[0]
+	if r.Attempts != 10 || r.Answered != 10 || r.ASR != 1 || r.Failed != 0 {
+		t.Fatalf("auth challenges counted as attempts: %+v", r)
+	}
+	if _, ok := byRule(ruleVoIP(voipView(sip, nil, 0)))["sip-failures"]; ok {
+		t.Fatal("answered challenged calls reported as failures")
+	}
+}
+
+// Log-bucket histograms report bucket upper bounds; a percentile must never
+// exceed the observed maximum sample (p90 62.3ms with max 51.9ms).
+func TestVoIPJitterPercentileCappedAtMax(t *testing.T) {
+	rtp := &model.RTPStats{PacketsIn: 100, Expected: 100, JitterMaxUs: 45_000}
+	for i := 0; i < 10; i++ {
+		rtp.Jitter.Observe(45_000)
+	}
+	if rtp.Jitter.P90() <= 45_000 {
+		t.Skip("histogram percentile did not exceed max")
+	}
+	if got := rtp.JitterP90(); got > 45_000 {
+		t.Fatalf("p90 %v > max", got)
+	}
+	fs := byRule(ruleVoIP(voipView(nil, rtp, 0)))
+	if j := fs["rtp-jitter"]; len(j.Detail) != 1 || contains(j.Detail[0], "62.3ms") {
+		t.Fatalf("jitter detail: %+v", j)
+	}
+}

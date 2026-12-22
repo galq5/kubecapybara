@@ -65,8 +65,7 @@ static __always_inline void record(struct cg_io *io, struct bio_start *st, __u32
 	hist_add(&io->lat, (bpf_ktime_get_ns() - st->ts) / 1000);
 }
 
-SEC("tp_btf/block_bio_queue")
-int BPF_PROG(on_bio_queue, struct bio *bio)
+static __always_inline int bio_queue(struct bio *bio)
 {
 	__u64 key = (__u64)bio;
 	struct bio_start st = {};
@@ -88,6 +87,22 @@ int BPF_PROG(on_bio_queue, struct bio *bio)
 	bpf_map_update_elem(&bios, &key, &st, BPF_ANY);
 	return 0;
 }
+
+#ifdef BIO_QUEUE_OLD
+/* Linux < 5.11 passed the request_queue as the first argument. */
+SEC("tp_btf/block_bio_queue")
+int BPF_PROG(on_bio_queue, struct request_queue *q, struct bio *bio)
+{
+	(void)q;
+	return bio_queue(bio);
+}
+#else
+SEC("tp_btf/block_bio_queue")
+int BPF_PROG(on_bio_queue, struct bio *bio)
+{
+	return bio_queue(bio);
+}
+#endif
 
 SEC("tp_btf/block_rq_complete")
 int BPF_PROG(on_rq_complete, struct request *rq, blk_status_t error, unsigned int nr_bytes)

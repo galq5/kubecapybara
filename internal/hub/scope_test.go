@@ -2,6 +2,7 @@ package hub
 
 import (
 	"testing"
+	"time"
 
 	"github.com/galq5/kubecapybara/internal/k8smeta"
 	"github.com/galq5/kubecapybara/internal/model"
@@ -122,5 +123,27 @@ func TestPruneMeta(t *testing.T) {
 	}
 	if pm.PodByIP("10.0.1.1") == nil || len(pm.Nodes) != 2 {
 		t.Error("pruned meta not indexed / nodes missing")
+	}
+}
+
+// Without metadata a namespace filter cannot decide membership; keep the
+// data (the caller reports the metadata error) instead of dropping all of it.
+func TestApplyNamespaceWithoutMetaKeepsData(t *testing.T) {
+	in := testSnaps()
+	out := Apply(in, nil, Scope{Namespace: "shop"})
+	p, e := count(out)
+	if p != 5 || e != 4 {
+		t.Fatalf("without metadata: got %d pairs %d entities, want all 5/4", p, e)
+	}
+}
+
+func TestRoundRangeCoversAtLeastOneBucket(t *testing.T) {
+	h := &Hub{cfg: Config{CacheTTL: time.Minute}}
+	from := time.Unix(600, 0)
+	for _, to := range []time.Time{from, from.Add(30 * time.Second), from.Add(59 * time.Second)} {
+		rf, rt := h.roundRange(from, to, false)
+		if !rt.After(rf) || rt.Sub(rf) < time.Minute {
+			t.Fatalf("range [%v, %v] became [%v, %v)", from, to, rf, rt)
+		}
 	}
 }

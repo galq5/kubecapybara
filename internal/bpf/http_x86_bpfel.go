@@ -58,6 +58,25 @@ type HttpReadArgs struct {
 	Pad uint32
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	HttpMapHttpEvents       = "http_events"
+	HttpMapPending          = "pending"
+	HttpMapPendingMux       = "pending_mux"
+	HttpMapReads            = "reads"
+	HttpMapScratch          = "scratch"
+	HttpProgEnterReadTp     = "enter_read_tp"
+	HttpProgEnterRecvfromTp = "enter_recvfrom_tp"
+	HttpProgEnterSendtoTp   = "enter_sendto_tp"
+	HttpProgEnterWriteTp    = "enter_write_tp"
+	HttpProgEnterWritevTp   = "enter_writev_tp"
+	HttpProgExitReadTp      = "exit_read_tp"
+	HttpProgExitRecvfromTp  = "exit_recvfrom_tp"
+	HttpVarUnusedHttpEvent  = "unused_http_event"
+)
+
 // LoadHttp returns the embedded CollectionSpec for Http.
 func LoadHttp() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_HttpBytes)
@@ -78,7 +97,7 @@ func LoadHttp() (*ebpf.CollectionSpec, error) {
 //	*HttpMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadHttpObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadHttpObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadHttp()
 	if err != nil {
 		return err

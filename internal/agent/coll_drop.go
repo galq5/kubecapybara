@@ -22,29 +22,46 @@ func (c *dropCollector) Name() string { return "drops" }
 
 func (c *dropCollector) Start(a *Agent) error {
 	c.a = a
-	c.reasons = dropReasons()
+	reasons, hasEnum, known := dropReasons()
+	c.reasons = reasons
+	if known && !hasEnum {
+		return fmt.Errorf("%w: needs Linux 5.17+ drop reasons", errCollectorUnavailable)
+	}
 	if err := bpf.LoadDropObjects(&c.objs, nil); err != nil {
-		return fmt.Errorf("load (needs Linux 5.17+ drop reasons): %w", err)
+		if dropUnsupported(err) {
+			return fmt.Errorf("%w: needs Linux 5.17+ drop reasons: %v", errCollectorUnavailable, err)
+		}
+		return fmt.Errorf("load: %w", err)
 	}
 	return c.l.tracing(c.objs.OnKfreeSkb, "tp_btf/kfree_skb")
 }
 
-// dropReasons reads enum skb_drop_reason from kernel BTF.
-func dropReasons() map[uint32]string {
-	out := map[uint32]string{}
+// dropUnsupported recognizes a kernel whose kfree_skb tracepoint has no drop
+// reason argument (pre-5.17), in case BTF was unavailable to detect it.
+func dropUnsupported(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "kfree_skb") &&
+		(strings.Contains(msg, "argument") || strings.Contains(msg, "invalid bpf_context"))
+}
+
+// dropReasons reads enum skb_drop_reason from kernel BTF. known is false when
+// the kernel BTF could not be inspected; hasEnum reports whether the enum is
+// present.
+func dropReasons() (out map[uint32]string, hasEnum, known bool) {
+	out = map[uint32]string{}
 	spec, err := btf.LoadKernelSpec()
 	if err != nil {
-		return out
+		return out, false, false
 	}
 	var e *btf.Enum
 	if err := spec.TypeByName("skb_drop_reason", &e); err != nil {
-		return out
+		return out, false, true
 	}
 	for _, v := range e.Values {
 		name := strings.TrimPrefix(v.Name, "SKB_DROP_REASON_")
 		out[uint32(v.Value)] = name
 	}
-	return out
+	return out, true, true
 }
 
 func protoName(p uint8) string {

@@ -207,7 +207,12 @@ func Pods(w io.Writer, st Style, v *analysis.View, f Filter) {
 			cpu = fmt.Sprintf("%.3f", v.CoresUsed(sc))
 			runq = analysis.Dur(sc.RunQ.P99())
 			total := float64(sc.TotalNs())
-			share := func(k string) string { return analysis.Pct(float64(sc.OffNs[k]) / total) }
+			share := func(k string) string {
+				if total == 0 {
+					return "-"
+				}
+				return analysis.Pct(float64(sc.OffNs[k]) / total)
+			}
 			waitCPU, disk, netw, lock = share(model.StateRunQ), share(model.StateDisk), share(model.StateNet), share(model.StateLock)
 			if sc.RunQ.P99() > 20e3 {
 				runq = st.Warn(runq)
@@ -267,7 +272,7 @@ func PodRows(v *analysis.View, f Filter) []*analysis.EntityView { return EntityR
 // EntityRows returns the pods and, with hosts, the processes running on
 // the nodes outside pods (kubelet, container runtime, system services).
 func EntityRows(v *analysis.View, f Filter, hosts bool) []*analysis.EntityView {
-	var out []*analysis.EntityView
+	out := make([]*analysis.EntityView, 0)
 	for _, e := range v.Entities {
 		switch e.Endpoint.Kind {
 		case analysis.KindPod:
@@ -777,59 +782,23 @@ func Nodes(w io.Writer, st Style, v *analysis.View, f Filter, detail int) {
 // serve the same routes, so their rows are merged unless perPod is set
 // (outlier replicas are reported separately).
 func HTTP(w io.Writer, st Style, v *analysis.View, f Filter, perPod bool) {
-	type row struct {
-		name string
-		ep   *model.HTTPEndpoint
-		pods map[string]bool
-	}
-	by := map[string]*row{}
-	var rows []*row
-	for _, e := range v.Entities {
-		if !f.ns(e.Endpoint) {
-			continue
-		}
-		name := e.Endpoint.WorkloadKey()
-		if perPod {
-			name = e.Endpoint.Display()
-		}
-		for _, ep := range e.Stats.HTTP {
-			if !f.match(name, e.Endpoint.Display(), ep.Path, ep.Method) {
-				continue
-			}
-			k := name + "\x00" + ep.Role + " " + ep.Method + " " + ep.Path
-			r, ok := by[k]
-			if !ok {
-				r = &row{name: name, ep: &model.HTTPEndpoint{Role: ep.Role, Method: ep.Method, Path: ep.Path}, pods: map[string]bool{}}
-				by[k] = r
-				rows = append(rows, r)
-			}
-			r.ep.Merge(ep)
-			r.pods[e.ID] = true
-		}
-	}
+	rows := HTTPRows(v, f, perPod)
 	if len(rows) == 0 {
 		Note(w, st, "no HTTP/1.x traffic observed (the http collector is opt-in: run the agent with --l7; TLS traffic is not visible)")
 		return
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].ep.Count != rows[j].ep.Count {
-			return rows[i].ep.Count > rows[j].ep.Count
-		}
-		return rows[i].name+rows[i].ep.Role < rows[j].name+rows[j].ep.Role
-	})
 	t := &Table{Headers: []string{"WORKLOAD", "PODS", "ROLE", "METHOD", "PATH", "RPS", "5xx", "4xx", "p50", "p99"},
 		Right: map[int]bool{1: true, 5: true, 6: true, 7: true, 8: true, 9: true}, MaxCol: 50}
 	if perPod {
 		t.Headers[0] = "POD"
 	}
 	for _, r := range rows {
-		ep := r.ep
-		e5 := analysis.Pct(float64(ep.Status["5xx"]) / float64(ep.Count))
-		if ep.Status["5xx"] > 0 {
+		e5 := analysis.Pct(r.ErrorRate5xx)
+		if r.Errors5xx > 0 {
 			e5 = st.Warn(e5)
 		}
-		t.AddRow(r.name, fmt.Sprint(len(r.pods)), ep.Role, ep.Method, ep.Path, analysis.Rate(v.PerSec(ep.Count)), e5,
-			analysis.Pct(float64(ep.Status["4xx"])/float64(ep.Count)), analysis.Dur(ep.Lat.P50()), analysis.Dur(ep.Lat.P99()))
+		t.AddRow(r.Workload, fmt.Sprint(r.Pods), r.Role, r.Method, r.Path, analysis.Rate(r.RPS), e5,
+			analysis.Pct(r.ErrorRate4xx), analysis.Dur(r.P50Us), analysis.Dur(r.P99Us))
 	}
 	if perPod {
 		t.dropColumn(1)
@@ -849,24 +818,7 @@ func EventsNewestFirst(w io.Writer, st Style, v *analysis.View, f Filter, types 
 }
 
 func events(w io.Writer, st Style, v *analysis.View, f Filter, types map[string]bool, limit int, newestFirst bool) {
-	var evs []analysis.EventView
-	for _, e := range v.Events {
-		if len(types) > 0 && !types[e.Type] {
-			continue
-		}
-		if !f.ns(e.Endpoint) || !f.match(e.Endpoint.Display(), e.Message, e.Type) {
-			continue
-		}
-		evs = append(evs, e)
-	}
-	if limit > 0 && len(evs) > limit {
-		evs = evs[len(evs)-limit:]
-	}
-	if newestFirst {
-		for i, j := 0, len(evs)-1; i < j; i, j = i+1, j-1 {
-			evs[i], evs[j] = evs[j], evs[i]
-		}
-	}
+	evs := FilterEvents(v, f, types, limit, newestFirst)
 	podW := 40
 	if st.Width > 0 && st.Width < 130 {
 		podW = 26
@@ -885,7 +837,7 @@ func Security(w io.Writer, st Style, v *analysis.View, f Filter) {
 	Section(w, st, "Exec sessions and suspicious shells")
 	Events(w, st, v, f, map[string]bool{model.EvExecSession: true, model.EvShell: true}, 50)
 	Section(w, st, "Undeclared listening ports")
-	und := analysis.UndeclaredPorts(v)
+	und := FilterUndeclaredPorts(v, f)
 	if len(und) == 0 {
 		Note(w, st, "none")
 	}
@@ -895,14 +847,11 @@ func Security(w io.Writer, st Style, v *analysis.View, f Filter) {
 	Section(w, st, "Blocked by NetworkPolicies / firewall")
 	Denials(w, st, v, f)
 	Section(w, st, "Internet egress")
-	ext := analysis.ExternalEgress(v)
+	ext := FilterEgress(v, f)
 	if len(ext) == 0 {
 		Note(w, st, "none")
 	}
 	for _, x := range ext {
-		if !f.match(x.Workload) {
-			continue
-		}
 		fmt.Fprintf(w, "  %s (%s)\n", st.Accent(x.Workload), analysis.Bytes(float64(x.Bytes)))
 		for _, d := range x.Destinations {
 			fmt.Fprintf(w, "      → %s\n", d)

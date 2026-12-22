@@ -1,6 +1,11 @@
 package cgroups
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+)
 
 func TestParsePath(t *testing.T) {
 	cases := []struct {
@@ -47,3 +52,24 @@ func TestHostPath(t *testing.T) {
 }
 
 const hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// A cgroup created right after the last scan must not stay unresolved for
+// the rescan throttle interval: new pods start while the agent starts.
+func TestLookupResolvesNewCgroupImmediately(t *testing.T) {
+	root := t.TempDir()
+	podDir := filepath.Join(root, "kubepods.slice", "kubepods-burstable.slice",
+		"kubepods-burstable-pod8b5a2c1e_1234_4abc_9def_0123456789ab.slice")
+	r := NewResolver(root) // scans the empty root; lastScan just happened
+	if err := os.MkdirAll(podDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(podDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fi.Sys().(*syscall.Stat_t).Ino
+	info := r.Lookup(id)
+	if info.PodUID != "8b5a2c1e-1234-4abc-9def-0123456789ab" || info.Entity == "" || info.Entity[:4] != "pod:" {
+		t.Fatalf("new cgroup not resolved: %+v", info)
+	}
+}

@@ -254,10 +254,9 @@ func (c *procCollector) handle(ev *bpf.ProcCapyProcEvent) {
 			switch {
 			case ev.Code == 15 || fromRuntime:
 				c.markTerminating(key, t)
-			case ev.Code == 9 && c.isTermination(key, 0, 0, t):
-			default:
-				a.rec.Crash(target.Entity, msg, t)
 			}
+			// A signal the process handles (or ignores) does not kill it:
+			// the exit event reports a crash when it actually dies.
 		}
 
 	case procEvOOM:

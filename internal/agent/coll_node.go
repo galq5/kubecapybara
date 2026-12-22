@@ -175,6 +175,12 @@ func (c *nodeCollector) netStack(ns *model.NodeStats) {
 	}
 }
 
+// procListen is a listener parsed from /proc/net/tcp{,6} plus its inode.
+type procListen struct {
+	model.Listen
+	inode uint64
+}
+
 // scanExistingListeners discovers sockets that were already listening when
 // the agent started by reading /proc/<pid>/net/tcp{,6} once per network
 // namespace of pod processes.
@@ -183,6 +189,7 @@ func scanExistingListeners(a *Agent) {
 	if err != nil {
 		return
 	}
+	owners := socketOwnerComms(a.cfg.ProcRoot)
 	seenNS := map[string]bool{}
 	// hostNetwork pods share the host namespace: its sockets belong to host
 	// processes (sshd, kubelet...), not to the pod
@@ -205,31 +212,81 @@ func scanExistingListeners(a *Agent) {
 			continue
 		}
 		seenNS[nsLink+info.Entity] = true
-		comm, _ := os.ReadFile(filepath.Join(a.cfg.ProcRoot, e.Name(), "comm"))
 		for _, f := range []string{"tcp", "tcp6"} {
 			for _, l := range parseProcNetListen(filepath.Join(a.cfg.ProcRoot, e.Name(), "net", f)) {
 				l.Entity = info.Entity
-				l.Comm = strings.TrimSpace(string(comm))
+				// The scanned PID is usually the sandbox pause process, not
+				// the owner of every socket in that netns. Resolve the comm
+				// from the socket inode instead of blaming "pause".
+				l.Comm = owners[l.inode]
 				l.Time = time.Now()
-				a.rec.Listen(l)
+				a.rec.Listen(l.Listen)
 			}
 		}
 	}
 }
 
+// socketOwnerComms maps socket inode numbers to the comm of the process that
+// holds them (from /proc/<pid>/fd socket:[inode] links).
+func socketOwnerComms(procRoot string) map[uint64]string {
+	out := map[uint64]string{}
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if _, err := strconv.ParseUint(e.Name(), 10, 32); err != nil {
+			continue
+		}
+		fdDir := filepath.Join(procRoot, e.Name(), "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		comm := ""
+		for _, fd := range fds {
+			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			if err != nil {
+				continue
+			}
+			rest, ok := strings.CutPrefix(link, "socket:[")
+			if !ok {
+				continue
+			}
+			inodeStr, ok := strings.CutSuffix(rest, "]")
+			if !ok {
+				continue
+			}
+			inode, err := strconv.ParseUint(inodeStr, 10, 64)
+			if err != nil {
+				continue
+			}
+			if comm == "" {
+				if b, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "comm")); err == nil {
+					comm = strings.TrimSpace(string(b))
+				}
+			}
+			if comm != "" {
+				out[inode] = comm
+			}
+		}
+	}
+	return out
+}
+
 // parseProcNetListen returns LISTEN sockets from a /proc/net/tcp style file.
-func parseProcNetListen(path string) []model.Listen {
+func parseProcNetListen(path string) []procListen {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	var out []model.Listen
+	var out []procListen
 	sc := bufio.NewScanner(f)
 	sc.Scan() // header
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) < 4 || fields[3] != "0A" {
+		if len(fields) < 10 || fields[3] != "0A" {
 			continue
 		}
 		hostport := strings.Split(fields[1], ":")
@@ -240,7 +297,8 @@ func parseProcNetListen(path string) []model.Listen {
 		if err != nil {
 			continue
 		}
-		out = append(out, model.Listen{Port: uint16(port), Addr: decodeProcAddr(hostport[0])})
+		inode, _ := strconv.ParseUint(fields[9], 10, 64)
+		out = append(out, procListen{Listen: model.Listen{Port: uint16(port), Addr: decodeProcAddr(hostport[0])}, inode: inode})
 	}
 	return out
 }

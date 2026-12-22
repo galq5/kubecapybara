@@ -275,28 +275,30 @@ func ruleRestarts(v *View) []Finding {
 
 func ruleOOMAndMemory(v *View) []Finding {
 	var out []Finding
-	var near []string
-	var reclaim []string
+	var near, reclaim []string
+	var nearSubj, reclaimSubj []string
 	for _, e := range v.PodEntities() {
 		if r := e.Stats.Res; r != nil && r.MemMax > 0 {
 			ratio := float64(r.MemCurrent) / float64(r.MemMax)
 			if ratio >= v.th("memory-near-limit-ratio") {
 				near = append(near, fmt.Sprintf("%s: %s of %s (%s)", e.Endpoint.Display(), Bytes(float64(r.MemCurrent)), Bytes(float64(r.MemMax)), Pct(ratio)))
+				nearSubj = append(nearSubj, e.ID)
 			}
 		}
 		if s := e.Stats.Sched; s != nil && s.ReclaimNs > 100e6 {
 			reclaim = append(reclaim, fmt.Sprintf("%s: %s stalled in direct reclaim (%d stalls)", e.Endpoint.Display(), Dur(float64(s.ReclaimNs)/1e3), s.ReclaimCount))
+			reclaimSubj = append(reclaimSubj, e.ID)
 		}
 	}
 	if len(near) > 0 {
-		out = append(out, Finding{Severity: SevWarn, Category: "memory",
+		out = append(out, Finding{Severity: SevWarn, Category: "memory", Identity: "near-limit",
 			Title:  fmt.Sprintf("%d pod(s) above %s of their memory limit", len(near), Pct(v.th("memory-near-limit-ratio"))),
-			Detail: top(near, 10), Hint: "raise memory limits or fix the leak before the OOM killer does", Score: float64(len(near))})
+			Detail: top(near, 10), Subjects: nearSubj, Hint: "raise memory limits or fix the leak before the OOM killer does", Score: float64(len(near))})
 	}
 	if len(reclaim) > 0 {
-		out = append(out, Finding{Severity: SevWarn, Category: "memory",
+		out = append(out, Finding{Severity: SevWarn, Category: "memory", Identity: "reclaim",
 			Title:  "pods stalled by direct memory reclaim (latency spikes)",
-			Detail: top(reclaim, 10), Hint: "memory pressure on the cgroup or node; check limits and page cache usage", Score: float64(len(reclaim))})
+			Detail: top(reclaim, 10), Subjects: reclaimSubj, Hint: "memory pressure on the cgroup or node; check limits and page cache usage", Score: float64(len(reclaim))})
 	}
 	return out
 }
@@ -390,40 +392,48 @@ func ruleDNSErrors(v *View) []Finding {
 func ruleDNSSlow(v *View) []Finding {
 	var out []Finding
 	var slow []string
-	for _, e := range v.Entities {
+	var slowSubj []string
+	for _, e := range sortedEntities(v) {
 		d := e.Stats.DNS
 		if d == nil || d.Lat.Count < 20 {
 			continue
 		}
 		if p99 := d.Lat.P99(); p99 > v.th("dns-slow-p99-ms")*1e3 {
 			slow = append(slow, fmt.Sprintf("%s: p99 %s (p50 %s, %d lookups)", e.Endpoint.Display(), Dur(p99), Dur(d.Lat.P50()), d.Lat.Count))
+			slowSubj = append(slowSubj, e.ID)
 		}
 	}
 	if len(slow) > 0 {
 		sort.Strings(slow)
-		out = append(out, Finding{Severity: SevWarn, Category: "dns", Title: "slow DNS resolution",
-			Detail: top(slow, 10), Hint: "consider NodeLocal DNSCache, more CoreDNS replicas, or fixing ndots expansion", Score: float64(len(slow))})
+		out = append(out, Finding{Severity: SevWarn, Category: "dns", Identity: "resolution", Title: "slow DNS resolution",
+			Detail: top(slow, 10), Subjects: slowSubj, Hint: "consider NodeLocal DNSCache, more CoreDNS replicas, or fixing ndots expansion", Score: float64(len(slow))})
 	}
 	// server side: CoreDNS replica outliers
 	type srv struct {
-		name string
-		p99  float64
-		n    uint64
+		id, name string
+		p99      float64
+		n        uint64
 	}
 	var servers []srv
-	for _, e := range v.Entities {
+	for _, e := range sortedEntities(v) {
 		if d := e.Stats.DNSServer; d != nil && d.Lat.Count >= 20 {
-			servers = append(servers, srv{e.Endpoint.Display(), d.Lat.P99(), d.Lat.Count})
+			servers = append(servers, srv{e.ID, e.Endpoint.Display(), d.Lat.P99(), d.Lat.Count})
 		}
 	}
 	if len(servers) >= 2 {
-		sort.Slice(servers, func(i, j int) bool { return servers[i].p99 < servers[j].p99 })
+		sort.Slice(servers, func(i, j int) bool {
+			if servers[i].p99 != servers[j].p99 {
+				return servers[i].p99 < servers[j].p99
+			}
+			return servers[i].name < servers[j].name
+		})
 		median := servers[len(servers)/2].p99
 		for _, s := range servers {
 			if s.p99 > 3*median && s.p99 > 20e3 {
-				out = append(out, Finding{Severity: SevWarn, Category: "dns",
-					Title: fmt.Sprintf("DNS server replica %s is slow: p99 %s vs median %s", s.name, Dur(s.p99), Dur(median)),
-					Hint:  "the replica may be CPU throttled or on a noisy node; check its CPU limits and node", Score: s.p99})
+				out = append(out, Finding{Severity: SevWarn, Category: "dns", Identity: "replica|" + s.id,
+					Title:    fmt.Sprintf("DNS server replica %s is slow: p99 %s vs median %s", s.name, Dur(s.p99), Dur(median)),
+					Subjects: []string{s.id},
+					Hint:     "the replica may be CPU throttled or on a noisy node; check its CPU limits and node", Score: s.p99})
 			}
 		}
 	}
@@ -444,7 +454,12 @@ func ruleRefused(v *View) []Finding {
 	if len(edges) == 0 {
 		return nil
 	}
-	sort.Slice(edges, func(i, j int) bool { return edges[i].Stats.Refused > edges[j].Stats.Refused })
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].Stats.Refused != edges[j].Stats.Refused {
+			return edges[i].Stats.Refused > edges[j].Stats.Refused
+		}
+		return edgeName(edges[i]) < edgeName(edges[j])
+	})
 	f := Finding{Severity: SevWarn, Category: "network",
 		Title: fmt.Sprintf("%d connection attempts refused (%s/s)", total, Rate(v.PerSec(total))),
 		Hint:  "nothing is listening on the target port: wrong targetPort, app not started yet, or a Service without ready endpoints",
@@ -466,13 +481,19 @@ func ruleTimeouts(v *View) []Finding {
 	if len(edges) == 0 {
 		return nil
 	}
-	sort.Slice(edges, func(i, j int) bool { return edges[i].Stats.Timeouts > edges[j].Stats.Timeouts })
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].Stats.Timeouts != edges[j].Stats.Timeouts {
+			return edges[i].Stats.Timeouts > edges[j].Stats.Timeouts
+		}
+		return edgeName(edges[i]) < edgeName(edges[j])
+	})
 	f := Finding{Severity: SevWarn, Category: "network",
 		Title: fmt.Sprintf("connection attempts timing out on %d path(s)", len(edges)),
 		Hint:  "SYNs are silently dropped: NetworkPolicy, security groups/firewall, a dead node or an overloaded listen backlog",
 		Score: float64(len(edges))}
 	for _, e := range top(edges, 10) {
 		f.Detail = append(f.Detail, fmt.Sprintf("%s: %d timeouts, %d SYN retransmits", edgeName(e), e.Stats.Timeouts, e.Stats.SynRetrans))
+		f.Subjects = append(f.Subjects, e.Client.ID)
 	}
 	return []Finding{f}
 }
@@ -498,47 +519,70 @@ func ruleRetrans(v *View) []Finding {
 		}
 		sort.Float64s(vals)
 		median := vals[len(vals)/2]
-		for n, r := range nodeRetrans {
+		for _, n := range model.SortedKeys(nodeRetrans) {
+			r := nodeRetrans[n]
 			if float64(r) > 3*median && v.PerSec(r) > 0.2 {
-				out = append(out, Finding{Severity: SevWarn, Category: "network",
-					Title: fmt.Sprintf("node %s has elevated TCP retransmits: %s/s (cluster median %s/s)", n, Rate(v.PerSec(r)), Rate(median/v.Seconds())),
-					Hint:  "suspect the node's NIC, its host network, or an overloaded node; compare with `kubectl capybara nodes`",
-					Score: float64(r)})
+				out = append(out, Finding{Severity: SevWarn, Category: "network", Identity: "node|" + n,
+					Subjects: []string{"node:" + n},
+					Title:    fmt.Sprintf("node %s has elevated TCP retransmits: %s/s (cluster median %s/s)", n, Rate(v.PerSec(r)), Rate(median/v.Seconds())),
+					Hint:     "suspect the node's NIC, its host network, or an overloaded node; compare with `kubectl capybara nodes`",
+					Score:    float64(r)})
 			}
 		}
 	}
 	// per edge
 	var lines []string
+	subjByLine := map[string][]string{}
 	for _, e := range v.Edges {
 		conns := e.Stats.Connects + e.Stats.RTT.Count
 		if float64(e.Stats.Retrans) >= v.th("retransmits-min") && conns > 0 && float64(e.Stats.Retrans)/float64(conns) > 0.5 {
-			lines = append(lines, fmt.Sprintf("%s: %d retransmits (%s/s), RTT p99 %s", edgeName(e), e.Stats.Retrans, Rate(v.PerSec(e.Stats.Retrans)), Dur(e.Stats.RTT.P99())))
+			line := fmt.Sprintf("%s: %d retransmits (%s/s), RTT p99 %s", edgeName(e), e.Stats.Retrans, Rate(v.PerSec(e.Stats.Retrans)), Dur(e.Stats.RTT.P99()))
+			lines = append(lines, line)
+			subjByLine[line] = append(subjByLine[line], e.Client.ID)
 		}
 	}
 	if len(lines) > 0 {
 		sort.Strings(lines)
-		out = append(out, Finding{Severity: SevWarn, Category: "network", Title: "lossy network paths (high retransmits)",
-			Detail: top(lines, 10), Hint: "packet loss between these endpoints: congestion, a bad link, or drops (see the drops panel)", Score: float64(len(lines))})
+		var subj []string
+		for _, line := range top(lines, 10) {
+			for _, id := range subjByLine[line] {
+				addSubject(&subj, id)
+			}
+		}
+		out = append(out, Finding{Severity: SevWarn, Category: "network", Identity: "paths", Title: "lossy network paths (high retransmits)",
+			Detail: top(lines, 10), Subjects: subj, Hint: "packet loss between these endpoints: congestion, a bad link, or drops (see the drops panel)", Score: float64(len(lines))})
 	}
 	return out
 }
 
 func ruleMTU(v *View) []Finding {
 	var lines []string
+	subjByLine := map[string][]string{}
+	add := func(line string, e *Edge) {
+		lines = append(lines, line)
+		subjByLine[line] = append(subjByLine[line], e.Client.ID)
+	}
 	for _, e := range v.Edges {
 		s := e.Stats
 		if s.Retrans >= 10 && float64(s.RetransLarge) > 0.8*float64(s.Retrans) && (s.Timeouts > 0 || s.RTT.P99() > 200e3) {
-			lines = append(lines, fmt.Sprintf("%s: %d of %d retransmits are full-size segments", edgeName(e), s.RetransLarge, s.Retrans))
+			add(fmt.Sprintf("%s: %d of %d retransmits are full-size segments", edgeName(e), s.RetransLarge, s.Retrans), e)
 		}
 		if s.MTUReduced > 0 {
-			lines = append(lines, fmt.Sprintf("%s: path MTU reduced %d time(s) (ICMP fragmentation needed)", edgeName(e), s.MTUReduced))
+			add(fmt.Sprintf("%s: path MTU reduced %d time(s) (ICMP fragmentation needed)", edgeName(e), s.MTUReduced), e)
 		}
 	}
 	if len(lines) == 0 {
 		return nil
 	}
+	sort.Strings(lines)
+	var subj []string
+	for _, line := range top(lines, 10) {
+		for _, id := range subjByLine[line] {
+			addSubject(&subj, id)
+		}
+	}
 	return []Finding{{Severity: SevWarn, Category: "network", Title: "possible MTU problems (large packets lost, small ones pass)",
-		Detail: top(lines, 10), Hint: "check overlay/VPN MTU settings (e.g. VXLAN needs 50 bytes headroom) and that ICMP 'frag needed' is not blocked", Score: float64(len(lines))}}
+		Detail: top(lines, 10), Subjects: subj, Hint: "check overlay/VPN MTU settings (e.g. VXLAN needs 50 bytes headroom) and that ICMP 'frag needed' is not blocked", Score: float64(len(lines))}}
 }
 
 func ruleDrops(v *View) []Finding {
@@ -558,7 +602,7 @@ func ruleDrops(v *View) []Finding {
 		return nil
 	}
 	sev := SevInfo
-	var lines []string
+	var lines, subj []string
 	var total uint64
 	for _, r := range model.SortedKeys(byReason) {
 		n := byReason[r]
@@ -568,20 +612,28 @@ func ruleDrops(v *View) []Finding {
 			sev = SevWarn
 		}
 		ex := examples[r]
-		line := fmt.Sprintf("%s: %d (%s/s), e.g. %s → %s:%d/%s", r, n, Rate(v.PerSec(n)), v.IPEndpoint(ex.Src, "").Display(), v.IPEndpoint(ex.Dst, "").Display(), ex.Port, ex.Proto)
+		src, dst := v.IPEndpoint(ex.Src, ""), v.IPEndpoint(ex.Dst, "")
+		line := fmt.Sprintf("%s: %d (%s/s), e.g. %s → %s:%d/%s", r, n, Rate(v.PerSec(n)), src.Display(), dst.Display(), ex.Port, ex.Proto)
 		if desc != "" {
 			line += " - " + desc
 		}
 		lines = append(lines, line)
+		addSubject(&subj, src.ID, dst.ID)
 	}
 	return []Finding{{Severity: sev, Category: "network", Title: fmt.Sprintf("kernel dropped %d packets (%s/s)", total, Rate(v.PerSec(total))),
-		Detail: top(lines, 10), Score: float64(total),
+		Detail: top(lines, 10), Subjects: top(subj, 10), Score: float64(total),
 		Hint: "each reason says where in the kernel the packet died; `kubectl capybara nodes` lists them per flow, `kubectl capybara security` the ones blocked by policies"}}
 }
 
 func ruleConntrack(v *View) []Finding {
 	var out []Finding
-	for _, n := range v.Nodes {
+	names := make([]string, 0, len(v.Nodes))
+	for name := range v.Nodes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		n := v.Nodes[name]
 		s := n.Stats
 		if s.ConntrackMax > 0 {
 			r := float64(s.ConntrackCount) / float64(s.ConntrackMax)
@@ -592,18 +644,18 @@ func ruleConntrack(v *View) []Finding {
 				}
 				out = append(out, Finding{Severity: sev, Category: "network",
 					Title: fmt.Sprintf("node %s conntrack table %s full (%d/%d)", n.Name, Pct(r), s.ConntrackCount, s.ConntrackMax),
-					Hint:  "new connections will be dropped when full; raise net.netfilter.nf_conntrack_max or reduce connection churn", Score: r})
+					Hint:  "new connections will be dropped when full; raise net.netfilter.nf_conntrack_max or reduce connection churn", Score: r, Identity: "node|" + n.Name + "|table", Subjects: []string{"node:" + n.Name}})
 			}
 		}
 		if s.ConntrackDrop+s.ConntrackEarlyDrop > 0 {
 			out = append(out, Finding{Severity: SevCrit, Category: "network",
 				Title: fmt.Sprintf("node %s dropped %d packets because conntrack was full", n.Name, s.ConntrackDrop+s.ConntrackEarlyDrop), Score: 1,
-				Hint: "raise net.netfilter.nf_conntrack_max on the node and look for clients opening a connection per request (connection churn)"})
+				Hint: "raise net.netfilter.nf_conntrack_max on the node and look for clients opening a connection per request (connection churn)", Identity: "node|" + n.Name + "|drops", Subjects: []string{"node:" + n.Name}})
 		}
 		if s.ConntrackInsertFailed > 0 {
 			out = append(out, Finding{Severity: SevWarn, Category: "network",
 				Title: fmt.Sprintf("node %s: %d conntrack insert failures (SNAT source port races)", n.Name, s.ConntrackInsertFailed),
-				Hint:  "typically causes random 1s/5s connect delays to Services; consider --random-fully masquerading or NodeLocal DNSCache for DNS", Score: float64(s.ConntrackInsertFailed)})
+				Hint:  "typically causes random 1s/5s connect delays to Services; consider --random-fully masquerading or NodeLocal DNSCache for DNS", Score: float64(s.ConntrackInsertFailed), Identity: "node|" + n.Name + "|insert", Subjects: []string{"node:" + n.Name}})
 		}
 	}
 	return out
@@ -612,23 +664,27 @@ func ruleConntrack(v *View) []Finding {
 func ruleConnErrors(v *View) []Finding {
 	var out []Finding
 	var exhausted, unreach []string
-	for _, e := range v.Entities {
-		for errno, n := range e.Stats.ConnErrors {
+	var exhaustedSubj, unreachSubj []string
+	for _, e := range sortedEntities(v) {
+		for _, errno := range model.SortedKeys(e.Stats.ConnErrors) {
+			n := e.Stats.ConnErrors[errno]
 			switch errno {
 			case "EADDRNOTAVAIL":
 				exhausted = append(exhausted, fmt.Sprintf("%s: %d connect() calls failed with EADDRNOTAVAIL", e.Endpoint.Display(), n))
+				exhaustedSubj = append(exhaustedSubj, e.ID)
 			case "ENETUNREACH", "EHOSTUNREACH":
 				unreach = append(unreach, fmt.Sprintf("%s: %d × %s", e.Endpoint.Display(), n, errno))
+				unreachSubj = append(unreachSubj, e.ID)
 			}
 		}
 	}
 	if len(exhausted) > 0 {
-		out = append(out, Finding{Severity: SevCrit, Category: "network", Title: "ephemeral port exhaustion",
-			Detail: top(exhausted, 10), Hint: "too many short-lived outbound connections: enable keep-alive/pooling or widen net.ipv4.ip_local_port_range", Score: float64(len(exhausted))})
+		out = append(out, Finding{Severity: SevCrit, Category: "network", Identity: "port-exhaustion", Title: "ephemeral port exhaustion",
+			Detail: top(exhausted, 10), Subjects: exhaustedSubj, Hint: "too many short-lived outbound connections: enable keep-alive/pooling or widen net.ipv4.ip_local_port_range", Score: float64(len(exhausted))})
 	}
 	if len(unreach) > 0 {
-		out = append(out, Finding{Severity: SevWarn, Category: "network", Title: "connect() failing with unreachable network/host",
-			Detail: top(unreach, 10), Score: float64(len(unreach)),
+		out = append(out, Finding{Severity: SevWarn, Category: "network", Identity: "unreachable", Title: "connect() failing with unreachable network/host",
+			Detail: top(unreach, 10), Subjects: unreachSubj, Score: float64(len(unreach)),
 			Hint: "the pod has no route to the destination: check the CNI on its node, the pod's routes and whether the target network exists"})
 	}
 	return out
@@ -636,6 +692,7 @@ func ruleConnErrors(v *View) []Finding {
 
 func ruleChurn(v *View) []Finding {
 	var lines []string
+	subjByLine := map[string][]string{}
 	var score float64
 	for _, e := range v.Edges {
 		s := e.Stats
@@ -645,7 +702,9 @@ func ruleChurn(v *View) []Finding {
 		rate := v.PerSec(s.Connects)
 		avgLife := float64(s.LifetimeUs) / float64(s.Closes)
 		if rate >= 5 && avgLife < 1e6 {
-			lines = append(lines, fmt.Sprintf("%s: %s new connections/s, average lifetime %s", edgeName(e), Rate(rate), Dur(avgLife)))
+			line := fmt.Sprintf("%s: %s new connections/s, average lifetime %s", edgeName(e), Rate(rate), Dur(avgLife))
+			lines = append(lines, line)
+			subjByLine[line] = append(subjByLine[line], e.Client.ID)
 			score += rate
 		}
 	}
@@ -653,8 +712,14 @@ func ruleChurn(v *View) []Finding {
 		return nil
 	}
 	sort.Strings(lines)
+	var subj []string
+	for _, line := range top(lines, 10) {
+		for _, id := range subjByLine[line] {
+			addSubject(&subj, id)
+		}
+	}
 	return []Finding{{Severity: SevWarn, Category: "network", Title: "connection churn: clients open a new TCP connection per request",
-		Detail: top(lines, 10), Hint: "enable HTTP keep-alive / connection pooling; churn costs a handshake RTT per request, conntrack entries and ephemeral ports", Score: score}}
+		Detail: top(lines, 10), Subjects: subj, Hint: "enable HTTP keep-alive / connection pooling; churn costs a handshake RTT per request, conntrack entries and ephemeral ports", Score: score}}
 }
 
 func ruleCrossZone(v *View) []Finding {
@@ -678,6 +743,7 @@ func ruleCrossZone(v *View) []Finding {
 	}
 	for _, c := range top(costs, 8) {
 		f.Detail = append(f.Detail, fmt.Sprintf("%s → %s (%s → %s): %s/s ≈ %s/month", c.Client, c.Server, c.ClientZone, c.ServerZone, Bytes(c.BytesPerSec), Money(c.MonthlyUSD)))
+		addSubject(&f.Subjects, c.subjects...)
 	}
 	return []Finding{f}
 }
@@ -685,6 +751,7 @@ func ruleCrossZone(v *View) []Finding {
 func ruleAPIServer(v *View) []Finding {
 	type agg struct {
 		conns, bytes uint64
+		subjects     []string
 	}
 	by := map[string]*agg{}
 	for _, e := range v.Edges {
@@ -700,13 +767,17 @@ func ruleAPIServer(v *View) []Finding {
 		}
 		a.conns += e.Stats.Connects
 		a.bytes += e.Stats.BytesRx + e.Stats.BytesTx
+		addSubject(&a.subjects, e.Client.ID)
 	}
 	var lines []string
+	subjByLine := map[string][]string{}
 	var score float64
 	for k, a := range by {
 		cr, br := v.PerSec(a.conns), v.PerSec(a.bytes)
 		if cr > 1 || br > 1<<20 {
-			lines = append(lines, fmt.Sprintf("%s: %s connections/s, %s/s", k, Rate(cr), Bytes(br)))
+			line := fmt.Sprintf("%s: %s connections/s, %s/s", k, Rate(cr), Bytes(br))
+			lines = append(lines, line)
+			subjByLine[line] = a.subjects
 			score += br
 		}
 	}
@@ -714,8 +785,12 @@ func ruleAPIServer(v *View) []Finding {
 		return nil
 	}
 	sort.Strings(lines)
+	var subj []string
+	for _, line := range top(lines, 10) {
+		addSubject(&subj, subjByLine[line]...)
+	}
 	return []Finding{{Severity: SevWarn, Category: "network", Title: "workloads hammering the Kubernetes API server",
-		Detail: top(lines, 10), Hint: "use shared informers/watches instead of polling LIST calls, and reuse client connections", Score: score}}
+		Detail: top(lines, 10), Subjects: subj, Hint: "use shared informers/watches instead of polling LIST calls, and reuse client connections", Score: score}}
 }
 
 // ---------------------------------------------------------------- compute
@@ -758,7 +833,7 @@ func topCulprits(v *View, s *model.SchedStats, node string, n int) string {
 }
 
 func ruleThrottle(v *View) []Finding {
-	var lines []string
+	var lines, subj []string
 	var score float64
 	for _, e := range v.PodEntities() {
 		r := e.Stats.Res
@@ -770,31 +845,33 @@ func ruleThrottle(v *View) []Finding {
 			continue
 		}
 		lines = append(lines, fmt.Sprintf("%s: throttled in %s of CFS periods (%s throttled, limit %dm)", e.Endpoint.Display(), Pct(pct), Dur(float64(r.ThrottledUs)), r.CPUQuotaMilli))
+		subj = append(subj, e.ID)
 		score += pct
 	}
 	if len(lines) == 0 {
 		return nil
 	}
 	return []Finding{{Severity: SevWarn, Category: "cpu", Title: "CPU throttling (limits too low for bursts)",
-		Detail: top(lines, 10), Hint: "throttling adds latency even at low average CPU; raise or remove CPU limits for latency-sensitive services", Score: score}}
+		Detail: top(lines, 10), Subjects: subj, Hint: "throttling adds latency even at low average CPU; raise or remove CPU limits for latency-sensitive services", Score: score}}
 }
 
 func ruleDisk(v *View) []Finding {
-	var lines []string
-	for _, e := range v.Entities {
+	var lines, subj []string
+	for _, e := range sortedEntities(v) {
 		io := e.Stats.IO
 		if io == nil || io.Lat.Count < 20 {
 			continue
 		}
 		if p99 := io.Lat.P99(); p99 > v.th("disk-slow-p99-ms")*1e3 {
 			lines = append(lines, fmt.Sprintf("%s: block I/O p99 %s (%s read, %s written)", e.Endpoint.Display(), Dur(p99), Bytes(float64(io.ReadBytes)), Bytes(float64(io.WriteBytes))))
+			subj = append(subj, e.ID)
 		}
 	}
 	if len(lines) == 0 {
 		return nil
 	}
 	sort.Strings(lines)
-	return []Finding{{Severity: SevWarn, Category: "disk", Title: "slow disk I/O", Detail: top(lines, 10),
+	return []Finding{{Severity: SevWarn, Category: "disk", Title: "slow disk I/O", Detail: top(lines, 10), Subjects: subj,
 		Hint: "check volume IOPS/throughput limits and noisy neighbours on the same disk (`kubectl capybara nodes`)", Score: float64(len(lines))}}
 }
 
@@ -809,6 +886,7 @@ func ruleHTTP(v *View) []Finding {
 		pods                         int
 		worst                        *EntityView // replica with the highest error ratio
 		worstRatio                   float64
+		subj                         string // first pod, for the finding's subject
 	}
 	by := map[string]*agg{}
 	servers := map[string]bool{} // method+path served by an observed workload with errors
@@ -817,7 +895,7 @@ func ruleHTTP(v *View) []Finding {
 			k := e.Endpoint.WorkloadKey() + "\x00" + ep.Role + " " + ep.Method + " " + ep.Path
 			a, ok := by[k]
 			if !ok {
-				a = &agg{workload: e.Endpoint.WorkloadKey(), role: ep.Role, method: ep.Method, path: ep.Path}
+				a = &agg{workload: e.Endpoint.WorkloadKey(), role: ep.Role, method: ep.Method, path: ep.Path, subj: e.ID}
 				by[k] = a
 			}
 			a.ep.Merge(ep)
@@ -847,6 +925,7 @@ func ruleHTTP(v *View) []Finding {
 	}
 	var out []Finding
 	var errLines, slowLines []string
+	var errSubj, slowSubj []string
 	sev := SevWarn
 	for _, k := range keys {
 		a := by[k]
@@ -870,17 +949,19 @@ func ruleHTTP(v *View) []Finding {
 				line += "; callers affected: " + strings.Join(top(c, 3), ", ")
 			}
 			errLines = append(errLines, line)
+			errSubj = append(errSubj, a.subj)
 		}
 		if a.role == "server" && a.ep.Lat.P99() > v.th("http-slow-p99-ms")*1e3 {
 			slowLines = append(slowLines, fmt.Sprintf("%s %s: p99 %s (p50 %s)", a.workload, route, Dur(a.ep.Lat.P99()), Dur(a.ep.Lat.P50())))
+			slowSubj = append(slowSubj, a.subj)
 		}
 	}
 	if len(errLines) > 0 {
-		out = append(out, Finding{Severity: sev, Category: "http", Title: "HTTP 5xx errors", Detail: top(errLines, 10), Score: float64(len(errLines)),
+		out = append(out, Finding{Severity: sev, Category: "http", Identity: "5xx", Title: "HTTP 5xx errors", Detail: top(errLines, 10), Subjects: errSubj, Score: float64(len(errLines)),
 			Hint: "`kubectl capybara pod <pod>` shows what the failing server waits on (CPU, database, downstream calls); compare replicas with `kubectl capybara outliers` and a recent deploy with `kubectl capybara rollout <deployment>`"})
 	}
 	if len(slowLines) > 0 {
-		out = append(out, Finding{Severity: SevInfo, Category: "http", Title: fmt.Sprintf("slow HTTP endpoints (p99 > %s)", Dur(v.th("http-slow-p99-ms")*1e3)), Detail: top(slowLines, 10), Score: float64(len(slowLines)),
+		out = append(out, Finding{Severity: SevInfo, Category: "http", Identity: "slow", Title: fmt.Sprintf("slow HTTP endpoints (p99 > %s)", Dur(v.th("http-slow-p99-ms")*1e3)), Detail: top(slowLines, 10), Subjects: slowSubj, Score: float64(len(slowLines)),
 			Hint: "see where the time goes with `kubectl capybara pod <pod>` (waiting for CPU, database statements, dependencies) or `kubectl capybara profile <pod>`"})
 	}
 	return out
@@ -890,22 +971,25 @@ func ruleHTTP(v *View) []Finding {
 
 func ruleSecurity(v *View) []Finding {
 	var sessions, shells []string
+	var sessSubj, shellSubj []string
 	for _, e := range v.Events {
 		switch e.Type {
 		case model.EvExecSession:
 			sessions = append(sessions, fmt.Sprintf("%s %s: %s", e.Time.Format("15:04:05"), e.Endpoint.Display(), e.Message))
+			sessSubj = append(sessSubj, e.Endpoint.ID)
 		case model.EvShell:
 			shells = append(shells, fmt.Sprintf("%s %s: %s", e.Time.Format("15:04:05"), e.Endpoint.Display(), e.Message))
+			shellSubj = append(shellSubj, e.Endpoint.ID)
 		}
 	}
 	var out []Finding
 	if len(sessions) > 0 {
-		out = append(out, Finding{Severity: SevWarn, Category: "security", Title: fmt.Sprintf("%d interactive exec session(s) into containers", len(sessions)),
-			Detail: top(sessions, 10), Hint: "kubectl exec -it into production pods; verify these were expected", Score: float64(len(sessions))})
+		out = append(out, Finding{Severity: SevWarn, Category: "security", Identity: "exec-session", Title: fmt.Sprintf("%d interactive exec session(s) into containers", len(sessions)),
+			Detail: top(sessions, 10), Subjects: sessSubj, Hint: "kubectl exec -it into production pods; verify these were expected", Score: float64(len(sessions))})
 	}
 	if len(shells) > 0 {
-		out = append(out, Finding{Severity: SevWarn, Category: "security", Title: fmt.Sprintf("%d shell(s) spawned by application processes", len(shells)),
-			Detail: top(shells, 10), Hint: "applications rarely need to spawn shells; this can indicate command injection", Score: float64(len(shells))})
+		out = append(out, Finding{Severity: SevWarn, Category: "security", Identity: "shell", Title: fmt.Sprintf("%d shell(s) spawned by application processes", len(shells)),
+			Detail: top(shells, 10), Subjects: shellSubj, Hint: "applications rarely need to spawn shells; this can indicate command injection", Score: float64(len(shells))})
 	}
 	return out
 }
@@ -916,12 +1000,23 @@ func ruleUndeclaredPorts(v *View) []Finding {
 		return nil
 	}
 	var lines []string
+	subjByLine := map[string][]string{}
 	for _, u := range und {
-		lines = append(lines, fmt.Sprintf("%s listens on %s:%d (%s) - not in containerPorts or any Service", u.Endpoint.Display(), u.Addr, u.Port, u.Comm))
+		line := fmt.Sprintf("%s listens on %s:%d (%s) - not in containerPorts or any Service", u.Endpoint.Display(), u.Addr, u.Port, u.Comm)
+		lines = append(lines, line)
+		if u.Endpoint.ID != "" {
+			subjByLine[line] = append(subjByLine[line], u.Endpoint.ID)
+		} else if u.Entity != "" {
+			subjByLine[line] = append(subjByLine[line], u.Entity)
+		}
 	}
 	sort.Strings(lines)
+	var subj []string
+	for _, line := range top(lines, 10) {
+		addSubject(&subj, subjByLine[line]...)
+	}
 	return []Finding{{Severity: SevInfo, Category: "security", Title: fmt.Sprintf("%d undeclared listening port(s)", len(lines)),
-		Detail: top(lines, 10), Hint: "debug endpoints or unexpected services; declare them or turn them off", Score: float64(len(lines))}}
+		Detail: top(lines, 10), Subjects: subj, Hint: "debug endpoints or unexpected services; declare them or turn them off", Score: float64(len(lines))}}
 }
 
 func ruleExternalEgress(v *View) []Finding {
@@ -929,21 +1024,36 @@ func ruleExternalEgress(v *View) []Finding {
 	if len(ext) == 0 {
 		return nil
 	}
+	idsByWorkload := map[string][]string{}
+	for _, e := range v.PodEntities() {
+		k := e.Endpoint.WorkloadKey()
+		idsByWorkload[k] = append(idsByWorkload[k], e.ID)
+	}
 	var lines []string
+	subjByLine := map[string][]string{}
 	for _, x := range ext {
-		lines = append(lines, fmt.Sprintf("%s → %s (%s)", x.Workload, strings.Join(top(x.Destinations, 5), ", "), Bytes(float64(x.Bytes))))
+		line := fmt.Sprintf("%s → %s (%s)", x.Workload, strings.Join(top(x.Destinations, 5), ", "), Bytes(float64(x.Bytes)))
+		lines = append(lines, line)
+		subjByLine[line] = idsByWorkload[x.Workload]
 	}
 	sort.Strings(lines)
+	var subj []string
+	for _, line := range top(lines, 10) {
+		addSubject(&subj, subjByLine[line]...)
+	}
 	return []Finding{{Severity: SevInfo, Category: "security", Title: fmt.Sprintf("%d workload(s) talk to the internet", len(ext)),
-		Detail: top(lines, 10), Hint: "`kubectl capybara netpol <workload>` generates an egress NetworkPolicy from observed traffic", Score: float64(len(ext))}}
+		Detail: top(lines, 10), Subjects: subj, Hint: "`kubectl capybara netpol <workload>` generates an egress NetworkPolicy from observed traffic", Score: float64(len(ext))}}
 }
 
 func ruleCollectors(v *View) []Finding {
 	var lines []string
+	subjByLine := map[string][]string{}
 	for _, n := range v.Nodes {
 		for c, st := range n.Collectors {
 			if st != "ok" && !strings.HasPrefix(st, "disabled") {
-				lines = append(lines, fmt.Sprintf("%s/%s: %s", n.Name, c, firstLine(st)))
+				line := fmt.Sprintf("%s/%s: %s", n.Name, c, firstLine(st))
+				lines = append(lines, line)
+				subjByLine[line] = append(subjByLine[line], "node:"+n.Name)
 			}
 		}
 	}
@@ -951,7 +1061,11 @@ func ruleCollectors(v *View) []Finding {
 		return nil
 	}
 	sort.Strings(lines)
-	return []Finding{{Severity: SevInfo, Category: "agent", Title: "some collectors are not running", Detail: top(lines, 10),
+	var subj []string
+	for _, line := range top(lines, 10) {
+		addSubject(&subj, subjByLine[line]...)
+	}
+	return []Finding{{Severity: SevInfo, Category: "agent", Title: "some collectors are not running", Detail: top(lines, 10), Subjects: subj,
 		Hint: "older kernels lack some hooks; data from these collectors is missing", Score: 0}}
 }
 
@@ -1009,6 +1123,7 @@ func rulePolicyDenials(v *View) []Finding {
 
 func ruleAcceptQueue(v *View) []Finding {
 	var over, slow []string
+	var overSubj, slowSubj []string
 	for _, e := range v.PodEntities() {
 		n := e.Stats.Net
 		if n == nil {
@@ -1016,23 +1131,25 @@ func ruleAcceptQueue(v *View) []Finding {
 		}
 		if n.ListenOverflows+n.ListenDrops > 0 {
 			over = append(over, fmt.Sprintf("%s: %d accept queue overflows, %d SYNs dropped", e.Endpoint.Display(), n.ListenOverflows, n.ListenDrops))
+			overSubj = append(overSubj, e.ID)
 		}
 		if n.ZeroWindowDrops+n.RcvQueueDrops > 0 || n.ToZeroWindowAdv > 10 {
 			slow = append(slow, fmt.Sprintf("%s: closed its receive window %d times, %d packets dropped (zero window %d, receive queue %d)",
 				e.Endpoint.Display(), n.ToZeroWindowAdv, n.ZeroWindowDrops+n.RcvQueueDrops, n.ZeroWindowDrops, n.RcvQueueDrops))
+			slowSubj = append(slowSubj, e.ID)
 		}
 	}
 	var out []Finding
 	if len(over) > 0 {
 		sort.Strings(over)
-		out = append(out, Finding{Severity: SevWarn, Category: "network", Title: "servers too slow to accept new connections (accept queue overflow)",
-			Detail: top(over, 10), Hint: "clients see connect timeouts/retries; add replicas, accept faster (more acceptor threads) or raise the listen backlog and net.core.somaxconn",
+		out = append(out, Finding{Severity: SevWarn, Category: "network", Identity: "accept-queue", Title: "servers too slow to accept new connections (accept queue overflow)",
+			Detail: top(over, 10), Subjects: overSubj, Hint: "clients see connect timeouts/retries; add replicas, accept faster (more acceptor threads) or raise the listen backlog and net.core.somaxconn",
 			Score: float64(len(over))})
 	}
 	if len(slow) > 0 {
 		sort.Strings(slow)
-		out = append(out, Finding{Severity: SevWarn, Category: "network", Title: "pods not reading their sockets fast enough (zero window)",
-			Detail: top(slow, 10), Hint: "the application is CPU starved, blocked, or receives faster than it processes; senders stall waiting for it",
+		out = append(out, Finding{Severity: SevWarn, Category: "network", Identity: "zero-window", Title: "pods not reading their sockets fast enough (zero window)",
+			Detail: top(slow, 10), Subjects: slowSubj, Hint: "the application is CPU starved, blocked, or receives faster than it processes; senders stall waiting for it",
 			Score: float64(len(slow))})
 	}
 	return out
@@ -1040,34 +1157,51 @@ func ruleAcceptQueue(v *View) []Finding {
 
 func ruleZeroWindow(v *View) []Finding {
 	var lines []string
+	subjByLine := map[string][]string{}
 	for _, e := range v.Edges {
 		if e.Stats.ZeroWindow >= 10 { // >= ~1s of stall (100ms samples)
-			lines = append(lines, fmt.Sprintf("%s: peer window closed for ~%s", edgeName(e), (time.Duration(e.Stats.ZeroWindow)*100*time.Millisecond).Round(100*time.Millisecond)))
+			line := fmt.Sprintf("%s: peer window closed for ~%s", edgeName(e), (time.Duration(e.Stats.ZeroWindow) * 100 * time.Millisecond).Round(100*time.Millisecond))
+			lines = append(lines, line)
+			subjByLine[line] = append(subjByLine[line], e.Client.ID)
 		}
 	}
 	if len(lines) == 0 {
 		return nil
 	}
 	sort.Strings(lines)
-	return []Finding{{Severity: SevWarn, Category: "network", Title: "transfers stalled by a slow receiver (zero window)", Detail: top(lines, 10),
+	var subj []string
+	for _, line := range top(lines, 10) {
+		for _, id := range subjByLine[line] {
+			addSubject(&subj, id)
+		}
+	}
+	return []Finding{{Severity: SevWarn, Category: "network", Title: "transfers stalled by a slow receiver (zero window)", Detail: top(lines, 10), Subjects: subj,
 		Hint: "the side being written to is not consuming data; check its CPU, GC pauses or downstream backpressure", Score: float64(len(lines))}}
 }
 
 func ruleSlowNodes(v *View) []Finding {
 	m := BuildNodeMatrix(v)
 	slow := m.SlowNodes()
+	names := make([]string, 0, len(slow))
+	for n := range slow {
+		names = append(names, n)
+	}
+	sort.Strings(names)
 	var out []Finding
-	for n, p50 := range slow {
-		out = append(out, Finding{Severity: SevWarn, Category: "network",
-			Title: fmt.Sprintf("node %s: network latency to other nodes is high (median RTT p50 %s)", n, Dur(p50)),
-			Hint:  "compare with `kubectl capybara nodes` (latency matrix): a single slow row/column points at that node's NIC, host network or overload",
-			Score: p50})
+	for _, n := range names {
+		p50 := slow[n]
+		out = append(out, Finding{Severity: SevWarn, Category: "network", Identity: "node|" + n,
+			Title:    fmt.Sprintf("node %s: network latency to other nodes is high (median RTT p50 %s)", n, Dur(p50)),
+			Subjects: []string{"node:" + n},
+			Hint:     "compare with `kubectl capybara nodes` (latency matrix): a single slow row/column points at that node's NIC, host network or overload",
+			Score:    p50})
 	}
 	return out
 }
 
 func ruleServiceBalance(v *View) []Finding {
 	var lines []string
+	var subj []string
 	var score float64
 	for _, sb := range ServiceBalances(v) {
 		if sb.Imbalance < 2 || (!sb.ByBytes && sb.Total < 20) {
@@ -1080,19 +1214,31 @@ func ruleServiceBalance(v *View) []Finding {
 		}
 		lines = append(lines, fmt.Sprintf("svc/%s: %s gets %s of %s across %d backends (fair share %s)",
 			sb.Service, busiest.Pod.Display(), Pct(busiest.Share), unit, len(sb.Backends), Pct(1/float64(len(sb.Backends)))))
+		addSubject(&subj, busiest.Pod.ID)
+		for _, b := range sb.Backends[1:] {
+			addSubject(&subj, b.Pod.ID)
+		}
 		score += sb.Imbalance
 	}
 	if len(lines) == 0 {
 		return nil
 	}
-	return []Finding{{Severity: SevWarn, Category: "network", Title: "uneven load balancing across Service backends", Detail: top(lines, 10),
+	return []Finding{{Severity: SevWarn, Category: "network", Title: "uneven load balancing across Service backends", Detail: top(lines, 10), Subjects: subj,
 		Hint:  "long-lived connections (HTTP/2, gRPC, pooled clients) stick to one backend; use client-side balancing, a mesh, or cap connection age (e.g. gRPC MaxConnectionAge)",
 		Score: score}}
 }
 
 func ruleRightsizing(v *View) []Finding {
 	rows := Rightsize(v, DefaultPricing)
-	var over, under []string
+	idsByWorkload := map[string][]string{}
+	for _, e := range v.PodEntities() {
+		if e.Pod == nil {
+			continue
+		}
+		k := e.Pod.Namespace + "/" + e.Pod.Workload
+		idsByWorkload[k] = append(idsByWorkload[k], e.ID)
+	}
+	var over, under, overSubj, underSubj []string
 	var savings float64
 	for _, r := range rows {
 		switch r.Verdict {
@@ -1100,11 +1246,13 @@ func ruleRightsizing(v *View) []Finding {
 			if r.MonthlyUSD >= 1 {
 				over = append(over, fmt.Sprintf("%s (%d pods): request %dm / %s, uses peak %.0fm / %s → %dm / %s, saves ≈ %s/month",
 					r.Workload, r.Pods, r.CPUReq, Bytes(float64(r.MemReq)), r.CPUPeak, Bytes(r.MemPeak), r.CPURec, Bytes(float64(r.MemRec)), Money(r.MonthlyUSD)))
+				addSubject(&overSubj, idsByWorkload[r.Workload]...)
 				savings += r.MonthlyUSD
 			}
 		case "under":
 			under = append(under, fmt.Sprintf("%s: peak %.0fm CPU vs request %dm, memory peak %s vs limit %s",
 				r.Workload, r.CPUPeak, r.CPUReq, Bytes(r.MemPeak), Bytes(float64(r.MemLim))))
+			addSubject(&underSubj, idsByWorkload[r.Workload]...)
 		}
 	}
 	var out []Finding
@@ -1113,20 +1261,21 @@ func ruleRightsizing(v *View) []Finding {
 		note = fmt.Sprintf(" (based on %s of data: use -w 1h or longer before changing requests)", time.Duration(v.Seconds()*float64(time.Second)).Round(time.Second))
 	}
 	if len(over) > 0 {
-		out = append(out, Finding{Severity: SevInfo, Category: "cost", Title: fmt.Sprintf("over-provisioned workloads: ≈ %s/month in unused requests%s", Money(savings), note),
-			Detail: top(over, 10), Hint: "`kubectl capybara rightsize` lists recommendations for every workload", Score: savings})
+		out = append(out, Finding{Severity: SevInfo, Category: "cost", Identity: "over", Title: fmt.Sprintf("over-provisioned workloads: ≈ %s/month in unused requests%s", Money(savings), note),
+			Detail: top(over, 10), Subjects: overSubj, Hint: "`kubectl capybara rightsize` lists recommendations for every workload", Score: savings})
 	}
 	if len(under) > 0 {
-		out = append(out, Finding{Severity: SevWarn, Category: "cpu", Title: "workloads using more than they request (risk of throttling, eviction or OOM)",
-			Detail: top(under, 10), Hint: "raise requests to the observed peak so the scheduler places them correctly", Score: float64(len(under))})
+		out = append(out, Finding{Severity: SevWarn, Category: "cpu", Identity: "under", Title: "workloads using more than they request (risk of throttling, eviction or OOM)",
+			Detail: top(under, 10), Subjects: underSubj, Hint: "raise requests to the observed peak so the scheduler places them correctly", Score: float64(len(under))})
 	}
 	return out
 }
 
 func ruleDB(v *View) []Finding {
 	var errLines, slowLines []string
+	var errSubj, slowSubj []string
 	var score float64
-	for _, e := range v.Entities {
+	for _, e := range sortedEntities(v) {
 		for _, q := range e.Stats.DB {
 			if q.Count < 10 {
 				continue
@@ -1141,10 +1290,12 @@ func ruleDB(v *View) []Finding {
 					kinds = " [" + strings.Join(top(ks, 3), ", ") + "]"
 				}
 				errLines = append(errLines, fmt.Sprintf("%s %s: %s errors (%d/%d)%s %s", e.Endpoint.Display(), q.Proto, Pct(r), q.Errors, q.Count, kinds, q.Query))
+				errSubj = append(errSubj, e.ID)
 				score += r * 10
 			}
 			if p99 := q.Lat.P99(); p99 > v.th("db-slow-p99-ms")*1e3 {
 				slowLines = append(slowLines, fmt.Sprintf("%s %s: p99 %s, %s/s: %s", e.Endpoint.Display(), q.Proto, Dur(p99), Rate(v.PerSec(q.Count)), q.Query))
+				slowSubj = append(slowSubj, e.ID)
 				score += p99 / 1e6
 			}
 		}
@@ -1152,27 +1303,28 @@ func ruleDB(v *View) []Finding {
 	var out []Finding
 	if len(errLines) > 0 {
 		sort.Strings(errLines)
-		out = append(out, Finding{Severity: SevWarn, Category: "db", Title: "database requests failing", Detail: top(errLines, 10),
+		out = append(out, Finding{Severity: SevWarn, Category: "db", Identity: "errors", Title: "database requests failing", Detail: top(errLines, 10), Subjects: errSubj,
 			Hint: "check the database logs for these statements (constraint violations, timeouts, permission errors)", Score: score})
 	}
 	if len(slowLines) > 0 {
 		sort.Strings(slowLines)
-		out = append(out, Finding{Severity: SevWarn, Category: "db", Title: fmt.Sprintf("slow database statements (p99 > %s)", Dur(v.th("db-slow-p99-ms")*1e3)), Detail: top(slowLines, 10),
+		out = append(out, Finding{Severity: SevWarn, Category: "db", Identity: "slow", Title: fmt.Sprintf("slow database statements (p99 > %s)", Dur(v.th("db-slow-p99-ms")*1e3)), Detail: top(slowLines, 10), Subjects: slowSubj,
 			Hint: "`kubectl capybara db` ranks statements by total time; look for missing indexes, lock waits or N+1 patterns", Score: score})
 	}
 	return out
 }
 
 func ruleFiles(v *View) []Finding {
-	var lines []string
+	var lines, subj []string
 	var score float64
-	for _, e := range v.Entities {
+	for _, e := range sortedEntities(v) {
 		for _, f := range e.Stats.Files {
 			if f.WaitNs < 1e9 && f.MaxNs < 500e6 {
 				continue
 			}
 			lines = append(lines, fmt.Sprintf("%s waited %s on %s (%s, %d slow ops, max %s)",
 				e.Endpoint.Display(), Dur(float64(f.WaitNs)/1e3), f.Path, f.FSType, f.Ops(), Dur(float64(f.MaxNs)/1e3)))
+			subj = append(subj, e.ID)
 			score += float64(f.WaitNs) / 1e9
 		}
 	}
@@ -1180,6 +1332,6 @@ func ruleFiles(v *View) []Finding {
 		return nil
 	}
 	sort.Strings(lines)
-	return []Finding{{Severity: SevWarn, Category: "disk", Title: "pods blocked on slow file operations", Detail: top(lines, 10),
+	return []Finding{{Severity: SevWarn, Category: "disk", Title: "pods blocked on slow file operations", Detail: top(lines, 10), Subjects: subj,
 		Hint: "network filesystems (nfs, cifs) and throttled cloud volumes are the usual cause; fsync-heavy apps suffer most", Score: score}}
 }

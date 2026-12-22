@@ -43,9 +43,7 @@ func NodeReports(v *View) []NodeReport {
 			}
 		}
 		for _, p := range s.Pairs {
-			if p.Side == "client" {
-				r.Retrans += p.Retrans
-			}
+			r.Retrans += p.Retrans
 		}
 	}
 	stolen := map[string]uint64{} // culprit entity key -> ns
@@ -61,9 +59,10 @@ func NodeReports(v *View) []NodeReport {
 	}
 	netBytes := map[string]uint64{}
 	for _, e := range v.Edges {
-		netBytes[e.Client.ID] += e.Stats.BytesTx + e.Stats.BytesRx
-		if e.Side == "server" {
-			netBytes[e.Server.ID] += e.Stats.BytesTx + e.Stats.BytesRx
+		bytes := e.Stats.BytesTx + e.Stats.BytesRx
+		netBytes[e.Client.ID] += bytes
+		if e.Server.ID != e.Client.ID {
+			netBytes[e.Server.ID] += bytes
 		}
 	}
 	for _, s := range v.Snaps {

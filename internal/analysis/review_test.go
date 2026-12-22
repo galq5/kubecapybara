@@ -281,3 +281,167 @@ func TestFindingSubjectsDoNotDependOnMapOrder(t *testing.T) {
 		}
 	}
 }
+
+// A hostNetwork pod's traffic appears from/to its node IP, never as its pod
+// IP: a podSelector peer would not match it. Cross-node host processes are
+// likewise not "node-local always allowed".
+func TestNetworkPolicyHostNetworkPeer(t *testing.T) {
+	_, m := fixture(t)
+	m.Pods["prom"] = &k8smeta.Pod{UID: "prom", Namespace: "mon", Name: "prom-0", Node: "node-a", IP: "10.0.1.20",
+		Labels: map[string]string{"app": "prom"}, Workload: "Deployment/prom", Phase: "Running"}
+	m.Pods["node-exp"] = &k8smeta.Pod{UID: "node-exp", Namespace: "mon", Name: "node-exporter-abc", Node: "node-b", IP: "192.168.0.2",
+		HostNetwork: true, Labels: map[string]string{"app": "node-exporter"}, Workload: "DaemonSet/node-exporter", Phase: "Running"}
+	m.Index()
+	v := Build(nil, m, Options{})
+	prom, ne := v.podEndpoint(m.Pods["prom"]), v.podEndpoint(m.Pods["node-exp"])
+	v.Edges = []*Edge{
+		{Client: prom, Server: ne, Port: 9100, Stats: &model.Pair{Connects: 10}},
+		{Client: ne, Server: prom, Port: 9090, Stats: &model.Pair{Connects: 10}},
+	}
+	out, err := SuggestNetworkPolicy(v, "mon", "Deployment/prom")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var np networkingv1.NetworkPolicy
+	if err := yaml.Unmarshal([]byte(out), &np); err != nil {
+		t.Fatal(err)
+	}
+	hasBlock := func(rules []networkingv1.NetworkPolicyEgressRule, cidr string, port int32) bool {
+		for _, r := range rules {
+			for _, p := range r.To {
+				if p.IPBlock == nil || p.IPBlock.CIDR != cidr {
+					continue
+				}
+				for _, np := range r.Ports {
+					if np.Port != nil && np.Port.IntVal == port {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if !hasBlock(np.Spec.Egress, "192.168.0.2/32", 9100) {
+		t.Fatalf("hostNetwork peer not allowed by node IP:\n%s", out)
+	}
+	hasIngress := false
+	for _, r := range np.Spec.Ingress {
+		for _, p := range r.From {
+			if p.IPBlock != nil && p.IPBlock.CIDR == "192.168.0.2/32" {
+				for _, np := range r.Ports {
+					if np.Port != nil && np.Port.IntVal == 9090 {
+						hasIngress = true
+					}
+				}
+			}
+		}
+	}
+	if !hasIngress {
+		t.Fatalf("hostNetwork client not allowed by node IP:\n%s", out)
+	}
+	if strings.Contains(out, "app: node-exporter") {
+		t.Fatalf("hostNetwork peer emitted as a podSelector:\n%s", out)
+	}
+
+	// a host process on another node is a real network peer; the node-local
+	// one (same node as the pod) is always allowed and needs no rule.
+	_, m = fixture(t)
+	v = Build(nil, m, Options{})
+	server := v.podEndpoint(m.Pods["pay-old"])
+	remote := Endpoint{Kind: KindHost, ID: "host:/system.slice/kubelet.service@node-a", Name: "kubelet", Node: "node-a", IP: "192.168.0.1"}
+	local := Endpoint{Kind: KindHost, ID: "host:/system.slice/kubelet.service@node-b", Name: "kubelet", Node: "node-b", IP: "192.168.0.2"}
+	v.Edges = []*Edge{
+		{Client: remote, Server: server, Port: 10250, Stats: &model.Pair{Connects: 1}},
+		{Client: local, Server: server, Port: 10250, Stats: &model.Pair{Connects: 1}},
+	}
+	out, err = SuggestNetworkPolicy(v, "shop", "Deployment/payments")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "192.168.0.1/32") {
+		t.Fatalf("cross-node host process not allowed:\n%s", out)
+	}
+	if strings.Contains(out, "192.168.0.2/32") {
+		t.Fatalf("same-node host process should be always allowed:\n%s", out)
+	}
+}
+
+// Distinct problems reported by the same rule must not share one controller
+// identity: the controller would otherwise keep only the first of them.
+func TestFindingVariantsHaveDistinctIdentities(t *testing.T) {
+	now := time.Now()
+	ep := func(id string) Endpoint {
+		return Endpoint{ID: id, Kind: KindPod, Namespace: "ns", Name: id}
+	}
+	v := &View{
+		Events: []EventView{
+			{Event: model.Event{Time: now, Type: model.EvExecSession, Message: "kubectl exec"}, Endpoint: ep("pod:a")},
+			{Event: model.Event{Time: now, Type: model.EvShell, Message: "sh"}, Endpoint: ep("pod:b")},
+		},
+		Entities: map[string]*EntityView{
+			"pod:a": {ID: "pod:a", Endpoint: ep("pod:a"), Stats: &model.EntityStats{
+				Res:        &model.Resources{MemCurrent: 95, MemMax: 100},
+				Sched:      &model.SchedStats{ReclaimNs: 1e9, ReclaimCount: 2},
+				ConnErrors: map[string]uint64{"EADDRNOTAVAIL": 3, "ENETUNREACH": 2},
+			}},
+		},
+	}
+	check := func(name string, fs []Finding, want int) {
+		t.Helper()
+		if len(fs) != want {
+			t.Fatalf("%s: got %d findings, want %d: %+v", name, len(fs), want, fs)
+		}
+		seen := map[string]bool{}
+		for _, f := range fs {
+			if f.Identity == "" {
+				t.Errorf("%s: finding %q has empty Identity", name, f.Title)
+			}
+			if seen[f.Identity] {
+				t.Errorf("%s: duplicate Identity %q", name, f.Identity)
+			}
+			seen[f.Identity] = true
+			if len(f.Subjects) == 0 {
+				t.Errorf("%s: finding %q has no Subjects", name, f.Title)
+			}
+		}
+	}
+	check("memory", ruleOOMAndMemory(v), 2)
+	check("security", ruleSecurity(v), 2)
+	check("connect-errors", ruleConnErrors(v), 2)
+}
+
+// Two host cgroups with the same basename (init.scope at the root and under
+// a user service) must not produce indistinguishable rows in node reports.
+func TestHostEndpointNamesAreUnique(t *testing.T) {
+	snaps, meta := fixture(t)
+	snaps[0].Entities["host:/init.scope"] = &model.EntityStats{ID: "host:/init.scope"}
+	snaps[0].Entities["host:/user.slice/user-1000.slice/user@1000.service/init.scope"] = &model.EntityStats{ID: "host:/user.slice/user-1000.slice/user@1000.service/init.scope"}
+	v := Build(snaps, meta, Options{})
+	seen := map[string]bool{}
+	n := 0
+	for _, e := range v.Entities {
+		if e.Endpoint.Kind != KindHost {
+			continue
+		}
+		n++
+		if seen[e.Endpoint.Display()] {
+			t.Fatalf("duplicate host label %q", e.Endpoint.Display())
+		}
+		seen[e.Endpoint.Display()] = true
+	}
+	if n < 2 {
+		t.Fatalf("only %d host entities", n)
+	}
+	if !seen["init@node-b"] && !seen["init@node-a"] {
+		t.Fatalf("root init label missing: %v", seen)
+	}
+	found := false
+	for name := range seen {
+		if strings.Contains(name, "user@1000/init@") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("user init not disambiguated: %v", seen)
+	}
+}

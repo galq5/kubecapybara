@@ -51,10 +51,12 @@ func (r resolver) ipNS(ip string) string {
 	return ""
 }
 
-func (r resolver) keepEntity(id string) bool { return r.ns == "" || r.entityNS(id) == r.ns }
+func (r resolver) keepEntity(id string) bool {
+	return r.ns == "" || r.meta == nil || r.entityNS(id) == r.ns
+}
 
 func (r resolver) keepPair(p *model.Pair) bool {
-	return r.ns == "" || r.entityNS(p.Owner) == r.ns || r.ipNS(p.Client) == r.ns || r.ipNS(p.Server) == r.ns
+	return r.ns == "" || r.meta == nil || r.entityNS(p.Owner) == r.ns || r.ipNS(p.Client) == r.ns || r.ipNS(p.Server) == r.ns
 }
 
 type flowKey struct {
@@ -215,7 +217,7 @@ func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snaps
 		// Things tied to an entity follow the namespace filter only: they are
 		// rare and matter even for otherwise quiet pods (crashes, OOMs).
 		for _, d := range s.Drops {
-			if r.ns == "" || r.ipNS(d.Src) == r.ns || r.ipNS(d.Dst) == r.ns {
+			if r.ns == "" || r.meta == nil || r.ipNS(d.Src) == r.ns || r.ipNS(d.Dst) == r.ns {
 				c.Drops = append(c.Drops, d)
 				ips[d.Src], ips[d.Dst] = true, true
 			}

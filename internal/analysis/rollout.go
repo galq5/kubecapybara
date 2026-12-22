@@ -2,8 +2,10 @@ package analysis
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/galq5/kubecapybara/internal/k8smeta"
 	"github.com/galq5/kubecapybara/internal/model"
@@ -244,6 +246,16 @@ func perPod(v float64, pods int) float64 {
 	return v / float64(pods)
 }
 
+// perPodCount formats a per-pod count compactly (2, 2.5, 0.33).
+func perPodCount(v float64) string {
+	s := strconv.FormatFloat(math.Round(v*100)/100, 'f', 2, 64)
+	s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	if s == "" || s == "-0" {
+		return "0"
+	}
+	return s
+}
+
 func compare(o, n RolloutMetrics, v *View) []CompareRow {
 	var rows []CompareRow
 	add := func(metric, old, nw string, bad bool, note string) {
@@ -257,7 +269,8 @@ func compare(o, n RolloutMetrics, v *View) []CompareRow {
 		return s
 	}
 	add("pods ready", oldS(fmt.Sprintf("%d/%d", o.Ready, o.Pods)), fmt.Sprintf("%d/%d", n.Ready, n.Pods), n.Ready < n.Pods, "")
-	add("restarts", oldS(fmt.Sprint(o.Restarts)), fmt.Sprint(n.Restarts), n.Restarts > o.Restarts && n.Restarts > 0, "")
+	oRestarts, nRestarts := perPod(float64(o.Restarts), o.Pods), perPod(float64(n.Restarts), n.Pods)
+	add("restarts", oldS(perPodCount(oRestarts)), perPodCount(nRestarts), nRestarts > oRestarts && nRestarts > 0, "per pod")
 	add("crashes (flight recorder)", oldS(fmt.Sprint(o.Crashes)), fmt.Sprint(n.Crashes), n.Crashes > 0, "")
 
 	oe, ne := ratio(float64(o.HTTP5xx), float64(o.HTTPReq)), ratio(float64(n.HTTP5xx), float64(n.HTTPReq))
@@ -268,9 +281,13 @@ func compare(o, n RolloutMetrics, v *View) []CompareRow {
 	}
 	add("outgoing RTT p99", oldS(Dur(o.OutRTT.P99())), Dur(n.OutRTT.P99()), worse(o.OutRTT, n.OutRTT, 3, 1e3), "network to dependencies")
 	add("outgoing connect p99", oldS(Dur(o.OutConnect.P99())), Dur(n.OutConnect.P99()), worse(o.OutConnect, n.OutConnect, 3, 1e3), "")
-	add("refused connections", oldS(fmt.Sprint(o.Refused)), fmt.Sprint(n.Refused), n.Refused > 2*o.Refused+2, "")
-	add("connect timeouts", oldS(fmt.Sprint(o.Timeouts)), fmt.Sprint(n.Timeouts), n.Timeouts > 2*o.Timeouts+1, "")
-	add("retransmits/s", oldS(Rate(v.PerSec(o.Retrans))), Rate(v.PerSec(n.Retrans)), n.Retrans > 20 && v.PerSec(n.Retrans) > 3*v.PerSec(o.Retrans), "")
+	oRefused, nRefused := perPod(float64(o.Refused), o.Pods), perPod(float64(n.Refused), n.Pods)
+	add("refused connections", oldS(perPodCount(oRefused)), perPodCount(nRefused), n.Refused > 2 && nRefused > 2*oRefused, "per pod")
+	oTimeouts, nTimeouts := perPod(float64(o.Timeouts), o.Pods), perPod(float64(n.Timeouts), n.Pods)
+	add("connect timeouts", oldS(perPodCount(oTimeouts)), perPodCount(nTimeouts), n.Timeouts > 1 && nTimeouts > 2*oTimeouts, "per pod")
+	oRetrans, nRetrans := perPod(float64(o.Retrans), o.Pods), perPod(float64(n.Retrans), n.Pods)
+	add("retransmits/s", oldS(Rate(perPod(v.PerSec(o.Retrans), o.Pods))), Rate(perPod(v.PerSec(n.Retrans), n.Pods)),
+		n.Retrans > 20 && nRetrans > 3*oRetrans, "per pod")
 	if o.DNSQueries+n.DNSQueries > 0 {
 		add("DNS failure rate", oldS(Pct(ratio(float64(o.DNSErrors), float64(o.DNSQueries)))), Pct(ratio(float64(n.DNSErrors), float64(n.DNSQueries))),
 			n.DNSErrors > 2 && ratio(float64(n.DNSErrors), float64(n.DNSQueries)) > 2*ratio(float64(o.DNSErrors), float64(o.DNSQueries))+0.01, "")

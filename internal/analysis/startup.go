@@ -69,6 +69,7 @@ func Startup(v *View, pod *k8smeta.Pod) *StartupReport {
 	var dnsFail, connFail int
 	var dnsTime time.Duration
 	var firstListen time.Time
+	seenDNSLatency := map[string]bool{}
 	for _, st := range v.Startups {
 		if st.Endpoint.ID != id {
 			continue
@@ -82,8 +83,14 @@ func Startup(v *View, pod *k8smeta.Pod) *StartupReport {
 			text := e.Message
 			switch e.Type {
 			case model.EvDNSQuery, model.EvDNSFail:
+				// Old agents emitted both EvDNSFail and EvDNSQuery for one
+				// failed reply; count its latency once if both are present.
 				if us, err := strconv.ParseUint(e.Fields["latencyUs"], 10, 64); err == nil {
-					dnsTime += time.Duration(us) * time.Microsecond
+					key := fmt.Sprintf("%d|%s|%s", e.Time.UnixNano(), e.Fields["name"], e.Fields["rcode"])
+					if !seenDNSLatency[key] {
+						seenDNSLatency[key] = true
+						dnsTime += time.Duration(us) * time.Microsecond
+					}
 				}
 				if e.Type == model.EvDNSFail {
 					dnsFail++

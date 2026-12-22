@@ -57,6 +57,23 @@ type VoipSipEvent struct {
 	Data   [1024]uint8
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	VoipMapPtClock        = "pt_clock"
+	VoipMapRtpStreams     = "rtp_streams"
+	VoipMapSipEvents      = "sip_events"
+	VoipProgVoipEgress    = "voip_egress"
+	VoipProgVoipIngress   = "voip_ingress"
+	VoipVarRtpHi          = "rtp_hi"
+	VoipVarRtpLo          = "rtp_lo"
+	VoipVarSipPorts       = "sip_ports"
+	VoipVarUnusedRtpKey   = "unused_rtp_key"
+	VoipVarUnusedRtpVal   = "unused_rtp_val"
+	VoipVarUnusedSipEvent = "unused_sip_event"
+)
+
 // LoadVoip returns the embedded CollectionSpec for Voip.
 func LoadVoip() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_VoipBytes)
@@ -77,7 +94,7 @@ func LoadVoip() (*ebpf.CollectionSpec, error) {
 //	*VoipMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadVoipObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadVoipObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadVoip()
 	if err != nil {
 		return err

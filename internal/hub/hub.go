@@ -267,7 +267,13 @@ func (h *Hub) roundRange(from, to time.Time, lite bool) (time.Time, time.Time) {
 	if lite && to.Sub(from) >= 10*time.Minute {
 		g = time.Minute // baselines: coarse and slowly changing
 	}
-	return from.Truncate(g), to.Truncate(g)
+	rf, rt := from.Truncate(g), to.Truncate(g)
+	if !rt.After(rf) {
+		// A range shorter than the cache granularity can collapse to an
+		// empty [t, t) window; cover at least one bucket.
+		rt = rf.Add(g)
+	}
+	return rf, rt
 }
 
 // Snapshots returns one snapshot per agent for [from, to].

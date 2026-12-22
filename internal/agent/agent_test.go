@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -294,3 +295,12 @@ func TestStatePersistence(t *testing.T) {
 }
 
 func slogDiscard() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+func TestDropUnsupportedError(t *testing.T) {
+	if !dropUnsupported(errors.New("func 'kfree_skb' doesn't have 3-th argument: invalid bpf_context access")) {
+		t.Fatal("missing tracepoint signature not recognized")
+	}
+	if dropUnsupported(errors.New("permission denied: locked memory")) {
+		t.Fatal("unrelated error classified as unsupported")
+	}
+}

@@ -19,6 +19,8 @@ type ZoneCost struct {
 	ClientZone, ServerZone string
 	BytesPerSec            float64
 	MonthlyUSD             float64
+
+	subjects []string
 }
 
 // CrossZoneCosts estimates inter-zone transfer costs per workload pair.
@@ -40,6 +42,7 @@ func CrossZoneCosts(v *View) []ZoneCost {
 			agg[k] = c
 		}
 		c.BytesPerSec += bytes / v.Seconds()
+		addSubject(&c.subjects, e.Client.ID, e.Server.ID)
 	}
 	var out []ZoneCost
 	const month = 30 * 24 * 3600
@@ -47,8 +50,40 @@ func CrossZoneCosts(v *View) []ZoneCost {
 		c.MonthlyUSD = c.BytesPerSec * month / 1e9 * v.Opts.CostPerGB * 2
 		out = append(out, *c)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].MonthlyUSD > out[j].MonthlyUSD })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MonthlyUSD != out[j].MonthlyUSD {
+			return out[i].MonthlyUSD > out[j].MonthlyUSD
+		}
+		if out[i].Client != out[j].Client {
+			return out[i].Client < out[j].Client
+		}
+		if out[i].Server != out[j].Server {
+			return out[i].Server < out[j].Server
+		}
+		if out[i].ClientZone != out[j].ClientZone {
+			return out[i].ClientZone < out[j].ClientZone
+		}
+		return out[i].ServerZone < out[j].ServerZone
+	})
 	return out
+}
+
+func addSubject(dst *[]string, ids ...string) {
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		found := false
+		for _, have := range *dst {
+			if have == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			*dst = append(*dst, id)
+		}
+	}
 }
 
 // ---------------------------------------------------------------- security
@@ -140,7 +175,12 @@ func ExternalEgress(v *View) []Egress {
 		sort.Strings(g.Destinations)
 		out = append(out, *g)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Bytes > out[j].Bytes })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Bytes != out[j].Bytes {
+			return out[i].Bytes > out[j].Bytes
+		}
+		return out[i].Workload < out[j].Workload
+	})
 	return out
 }
 

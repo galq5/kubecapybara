@@ -90,6 +90,28 @@ type NetSkInfo struct {
 	Key        NetPairKey
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	NetMapConnErrs        = "conn_errs"
+	NetMapListenPorts     = "listen_ports"
+	NetMapNetEvents       = "net_events"
+	NetMapPairs           = "pairs"
+	NetMapSocks           = "socks"
+	NetMapYoung           = "young"
+	NetMapZeroPair        = "zero_pair"
+	NetProgOnMtuReduced   = "on_mtu_reduced"
+	NetProgOnReceiveReset = "on_receive_reset"
+	NetProgOnRetransmit   = "on_retransmit"
+	NetProgOnSendReset    = "on_send_reset"
+	NetProgOnState        = "on_state"
+	NetProgOnTcpProbe     = "on_tcp_probe"
+	NetProgOnV4ConnectRet = "on_v4_connect_ret"
+	NetProgOnV6ConnectRet = "on_v6_connect_ret"
+	NetVarUnusedNetEvent  = "unused_net_event"
+)
+
 // LoadNet returns the embedded CollectionSpec for Net.
 func LoadNet() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_NetBytes)
@@ -110,7 +132,7 @@ func LoadNet() (*ebpf.CollectionSpec, error) {
 //	*NetMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadNetObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadNetObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadNet()
 	if err != nil {
 		return err

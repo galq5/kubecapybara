@@ -27,6 +27,16 @@ type DnsDnsEvent struct {
 	Data   [512]uint8
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	DnsMapDnsEvents      = "dns_events"
+	DnsProgDnsEgress     = "dns_egress"
+	DnsProgDnsIngress    = "dns_ingress"
+	DnsVarUnusedDnsEvent = "unused_dns_event"
+)
+
 // LoadDns returns the embedded CollectionSpec for Dns.
 func LoadDns() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_DnsBytes)
@@ -47,7 +57,7 @@ func LoadDns() (*ebpf.CollectionSpec, error) {
 //	*DnsMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadDnsObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadDnsObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadDns()
 	if err != nil {
 		return err

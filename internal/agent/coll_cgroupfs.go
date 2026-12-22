@@ -104,6 +104,21 @@ func readCPUMax(path string) uint64 {
 	return uint64(quota / period * 1000)
 }
 
+// readWorkingSet returns the cgroup's memory working set: memory.current
+// minus reclaimable inactive file cache, as kubelet accounts pod memory.
+// Page cache the kernel can evict must not trigger OOM warnings or sizing.
+func readWorkingSet(dir string) uint64 {
+	cur, ok := readUint(filepath.Join(dir, "memory.current"))
+	if !ok || cur == 0 {
+		return 0
+	}
+	inactive := readKV(filepath.Join(dir, "memory.stat"))["inactive_file"]
+	if inactive >= cur {
+		return 0
+	}
+	return cur - inactive
+}
+
 func (c *cgroupfsCollector) Collect(w *Window) {
 	now := time.Now()
 	seen := map[string]bool{}
@@ -113,11 +128,10 @@ func (c *cgroupfsCollector) Collect(w *Window) {
 		}
 		entity := "pod:" + uid
 		seen[entity] = true
-		mem, _ := readUint(filepath.Join(dir, "memory.current"))
+		mem := readWorkingSet(dir)
 		memMax, _ := readUint(filepath.Join(dir, "memory.max"))
 		cpu := readKV(filepath.Join(dir, "cpu.stat"))
 		events := readKV(filepath.Join(dir, "memory.events"))
-		peak, _ := readUint(filepath.Join(dir, "memory.peak"))
 		cur := cgCounters{
 			at:          now,
 			usageUs:     cpu["usage_usec"],
@@ -129,7 +143,7 @@ func (c *cgroupfsCollector) Collect(w *Window) {
 		res := &model.Resources{
 			MemCurrent:    mem,
 			MemMax:        memMax,
-			MemPeak:       peak,
+			MemPeak:       mem, // highest working set sample; Merge maxes it
 			CPUQuotaMilli: readCPUMax(filepath.Join(dir, "cpu.max")),
 			PSICPU:        readPSI(filepath.Join(dir, "cpu.pressure")),
 			PSIMem:        readPSI(filepath.Join(dir, "memory.pressure")),

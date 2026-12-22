@@ -36,6 +36,32 @@ type FilesFstart struct {
 	Pad [3]uint8
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	FilesMapFileEvents      = "file_events"
+	FilesMapStarts          = "starts"
+	FilesProgEnterFdatasync = "enter_fdatasync"
+	FilesProgEnterFsync     = "enter_fsync"
+	FilesProgEnterPread64   = "enter_pread64"
+	FilesProgEnterPwrite64  = "enter_pwrite64"
+	FilesProgEnterRead      = "enter_read"
+	FilesProgEnterReadv     = "enter_readv"
+	FilesProgEnterWrite     = "enter_write"
+	FilesProgEnterWritev    = "enter_writev"
+	FilesProgExitFdatasync  = "exit_fdatasync"
+	FilesProgExitFsync      = "exit_fsync"
+	FilesProgExitPread64    = "exit_pread64"
+	FilesProgExitPwrite64   = "exit_pwrite64"
+	FilesProgExitRead       = "exit_read"
+	FilesProgExitReadv      = "exit_readv"
+	FilesProgExitWrite      = "exit_write"
+	FilesProgExitWritev     = "exit_writev"
+	FilesVarThresholdNs     = "threshold_ns"
+	FilesVarUnusedFileEvent = "unused_file_event"
+)
+
 // LoadFiles returns the embedded CollectionSpec for Files.
 func LoadFiles() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_FilesBytes)
@@ -56,7 +82,7 @@ func LoadFiles() (*ebpf.CollectionSpec, error) {
 //	*FilesMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadFilesObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadFilesObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadFiles()
 	if err != nil {
 		return err

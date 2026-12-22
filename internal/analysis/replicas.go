@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -26,7 +27,23 @@ type Outlier struct {
 }
 
 // Factor is how many times worse the replica is than the median.
-func (o Outlier) Factor() float64 { return ratio(o.Value, o.Median) }
+func (o Outlier) Factor() float64 {
+	if o.Median == 0 {
+		if o.Value > 0 {
+			return math.Inf(1)
+		}
+		return 0
+	}
+	return o.Value / o.Median
+}
+
+// FactorString formats how many times worse the outlier is than the median.
+func (o Outlier) FactorString() string {
+	if x := o.Factor(); !math.IsInf(x, 1) {
+		return fmt.Sprintf("%.1f", x)
+	}
+	return "∞"
+}
 
 // Format renders a value of the outlier's unit.
 func (o Outlier) Format(v float64) string {
@@ -249,6 +266,7 @@ type SLOStatus struct {
 	BaseAvailBurn float64
 	BaseLatBurn   float64
 	HasBase       bool
+	subjects      []string // pods matching the SLO workload/service
 }
 
 // Burn is the worst current burn rate.
@@ -257,7 +275,7 @@ func (s SLOStatus) Burn() float64 { return max(s.AvailBurn, s.LatencyBurn) }
 // BaseBurn is the worst baseline burn rate.
 func (s SLOStatus) BaseBurn() float64 { return max(s.BaseAvailBurn, s.BaseLatBurn) }
 
-func sloTraffic(v *View, s SLO) (n, bad uint64, lat model.Hist) {
+func sloPods(v *View, s SLO) []string {
 	pods := map[string]bool{}
 	if s.Service != "" {
 		ns, name, _ := strings.Cut(s.Service, "/")
@@ -272,7 +290,16 @@ func sloTraffic(v *View, s SLO) (n, bad uint64, lat model.Hist) {
 			pods[e.ID] = true
 		}
 	}
+	out := make([]string, 0, len(pods))
 	for id := range pods {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sloTraffic(v *View, s SLO) (n, bad uint64, lat model.Hist) {
+	for _, id := range sloPods(v, s) {
 		e := v.Entities[id]
 		if e == nil {
 			continue
@@ -307,7 +334,7 @@ func burns(s SLO, n, bad uint64, lat model.Hist) (avail, latency, slow float64) 
 func EvaluateSLOs(cur, base *View, slos []SLO) []SLOStatus {
 	var out []SLOStatus
 	for _, s := range slos {
-		st := SLOStatus{SLO: s}
+		st := SLOStatus{SLO: s, subjects: sloPods(cur, s)}
 		var lat model.Hist
 		st.Requests, st.Errors, lat = sloTraffic(cur, s)
 		st.AvailBurn, st.LatencyBurn, st.Slow = burns(s, st.Requests, st.Errors, lat)
@@ -348,7 +375,7 @@ func SLOFindings(st []SLOStatus) []Finding {
 			continue
 		}
 		f := Finding{Severity: sev, Category: "slo", Rule: "slo-burn", Identity: s.Name + "|" + s.Workload + "|" + s.Service, Score: s.Burn(),
-			Title: fmt.Sprintf("SLO %s is burning its error budget %.1fx too fast", s.Name, s.Burn())}
+			Subjects: s.subjects, Title: fmt.Sprintf("SLO %s is burning its error budget %.1fx too fast", s.Name, s.Burn())}
 		if s.Availability > 0 {
 			f.Detail = append(f.Detail, fmt.Sprintf("availability %.2f%% (objective %.2f%%): burn %.1fx now, %.1fx over the baseline",
 				100*(1-ratio(float64(s.Errors), float64(s.Requests))), s.Availability, s.AvailBurn, s.BaseAvailBurn))
@@ -419,34 +446,63 @@ func Pools(v *View, base *View) []Pool {
 		}
 		out = append(out, *p)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Open > out[j].Open })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Open != out[j].Open {
+			return out[i].Open > out[j].Open
+		}
+		if out[i].Client != out[j].Client {
+			return out[i].Client < out[j].Client
+		}
+		if out[i].Server != out[j].Server {
+			return out[i].Server < out[j].Server
+		}
+		return out[i].Port < out[j].Port
+	})
 	return out
 }
 
 func rulePools(v *View, base *View) []Finding {
+	idsByWorkload := map[string][]string{}
+	for _, e := range v.PodEntities() {
+		k := e.Endpoint.WorkloadKey()
+		idsByWorkload[k] = append(idsByWorkload[k], e.ID)
+	}
 	var idle, storms []string
+	idleSubj, stormSubj := map[string][]string{}, map[string][]string{}
 	var score float64
 	for _, p := range Pools(v, base) {
 		perPod := float64(p.Idle) / float64(max(p.Pods, 1))
 		if perPod >= 50 {
-			idle = append(idle, fmt.Sprintf("%s → %s:%d: %d of %d connections idle (%.0f per pod)", p.Client, p.Server, p.Port, p.Idle, p.Open, perPod))
+			line := fmt.Sprintf("%s → %s:%d: %d of %d connections idle (%.0f per pod)", p.Client, p.Server, p.Port, p.Idle, p.Open, perPod)
+			idle = append(idle, line)
+			idleSubj[line] = idsByWorkload[p.Client]
 			score += perPod
 		}
 		if p.BaseRate > 0 && p.ConnPerSec >= 20 && p.ConnPerSec > 5*p.BaseRate {
-			storms = append(storms, fmt.Sprintf("%s → %s:%d: %s new connections/s (baseline %s/s)", p.Client, p.Server, p.Port, Rate(p.ConnPerSec), Rate(p.BaseRate)))
+			line := fmt.Sprintf("%s → %s:%d: %s new connections/s (baseline %s/s)", p.Client, p.Server, p.Port, Rate(p.ConnPerSec), Rate(p.BaseRate))
+			storms = append(storms, line)
+			stormSubj[line] = idsByWorkload[p.Client]
 			score += p.ConnPerSec
 		}
 	}
 	var out []Finding
 	if len(idle) > 0 {
 		sort.Strings(idle)
+		var subj []string
+		for _, line := range top(idle, 10) {
+			addSubject(&subj, idleSubj[line]...)
+		}
 		out = append(out, Finding{Severity: SevInfo, Category: "network", Rule: "pool-idle", Title: "oversized connection pools (many idle connections)",
-			Detail: top(idle, 10), Hint: "idle connections cost memory on both sides and count against server limits (e.g. max_connections); lower pool max-idle sizes", Score: score})
+			Detail: top(idle, 10), Subjects: subj, Hint: "idle connections cost memory on both sides and count against server limits (e.g. max_connections); lower pool max-idle sizes", Score: score})
 	}
 	if len(storms) > 0 {
 		sort.Strings(storms)
+		var subj []string
+		for _, line := range top(storms, 10) {
+			addSubject(&subj, stormSubj[line]...)
+		}
 		out = append(out, Finding{Severity: SevWarn, Category: "network", Rule: "connect-storm", Title: "connection storms (much higher connect rate than the baseline)",
-			Detail: top(storms, 10), Hint: "a restart wave, a pool that keeps recycling, or retries after failures; check restarts and refused connections", Score: score})
+			Detail: top(storms, 10), Subjects: subj, Hint: "a restart wave, a pool that keeps recycling, or retries after failures; check restarts and refused connections", Score: score})
 	}
 	return out
 }
@@ -459,14 +515,21 @@ func ruleOutliers(v *View) []Finding {
 	var lines []string
 	var subj []string
 	for _, o := range outs {
-		lines = append(lines, fmt.Sprintf("%s: %s %s vs %s median of %d siblings (×%.1f) on %s",
-			o.Pod.Display(), o.Metric, o.Format(o.Value), o.Format(o.Median), o.Siblings, o.Factor(), o.Pod.Node))
+		lines = append(lines, fmt.Sprintf("%s: %s %s vs %s median of %d siblings (×%s) on %s",
+			o.Pod.Display(), o.Metric, o.Format(o.Value), o.Format(o.Median), o.Siblings, o.FactorString(), o.Pod.Node))
 		subj = append(subj, o.Pod.ID)
 	}
 	f := Finding{Severity: SevWarn, Category: "replica", Rule: "outlier-replica", Title: fmt.Sprintf("%d replica(s) much worse than their siblings", len(outs)),
 		Detail: top(lines, 10), Subjects: subj, Score: float64(len(outs)),
 		Hint: "one bad replica drives tail latency: delete the pod to reschedule it, or check its node (`kubectl capybara nodes`)"}
-	for n, wls := range OutlierNodes(outs) {
+	an := OutlierNodes(outs)
+	nodeNames := make([]string, 0, len(an))
+	for n := range an {
+		nodeNames = append(nodeNames, n)
+	}
+	sort.Strings(nodeNames)
+	for _, n := range nodeNames {
+		wls := an[n]
 		f.Detail = append(f.Detail, fmt.Sprintf("node %s hosts outliers of %d workloads (%s): suspect the node", n, len(wls), strings.Join(wls, ", ")))
 	}
 	return []Finding{f}

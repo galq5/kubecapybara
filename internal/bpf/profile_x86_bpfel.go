@@ -23,6 +23,16 @@ type ProfileSampleKey struct {
 	Pad    uint32
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	ProfileMapProfileCgroups = "profile_cgroups"
+	ProfileMapSamples        = "samples"
+	ProfileMapStacks         = "stacks"
+	ProfileProgOnSample      = "on_sample"
+)
+
 // LoadProfile returns the embedded CollectionSpec for Profile.
 func LoadProfile() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_ProfileBytes)
@@ -43,7 +53,7 @@ func LoadProfile() (*ebpf.CollectionSpec, error) {
 //	*ProfileMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadProfileObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadProfileObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadProfile()
 	if err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,6 +46,11 @@ type Config struct {
 	Token string
 	Log   *slog.Logger
 }
+
+// errCollectorUnavailable marks a collector whose kernel prerequisite is
+// missing (e.g. drop reasons before Linux 5.17): it is disabled gracefully,
+// not reported as a failure.
+var errCollectorUnavailable = errors.New("collector unavailable")
 
 // Collector is one data source.
 type Collector interface {
@@ -178,8 +184,14 @@ func (a *Agent) Start() error {
 			continue
 		}
 		if err := c.Start(a); err != nil {
-			a.log.Warn("collector failed to start", "collector", c.Name(), "err", err)
-			a.setStatus(c.Name(), "error: "+err.Error())
+			if errors.Is(err, errCollectorUnavailable) {
+				reason := strings.TrimPrefix(err.Error(), errCollectorUnavailable.Error()+": ")
+				a.log.Info("collector unavailable", "collector", c.Name(), "reason", reason)
+				a.setStatus(c.Name(), "disabled ("+reason+")")
+			} else {
+				a.log.Warn("collector failed to start", "collector", c.Name(), "err", err)
+				a.setStatus(c.Name(), "error: "+err.Error())
+			}
 			_ = c.Close()
 			continue
 		}

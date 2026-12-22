@@ -168,8 +168,17 @@ static __always_inline void sk_local_remote(struct sock *sk, __u16 family, __u8 
 		ip4_to_16(laddr, BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr));
 		ip4_to_16(raddr, BPF_CORE_READ(sk, __sk_common.skc_daddr));
 	} else {
-		BPF_CORE_READ_INTO(laddr, sk, __sk_common.skc_v6_rcv_saddr.in6_u.u6_addr8);
-		BPF_CORE_READ_INTO(raddr, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+		/* BPF_CORE_READ_INTO writes sizeof(*(dst)) bytes; pass a real
+		 * 16-byte struct, not a pointer parameter (which is only one
+		 * byte per element and left the address uninitialized). The
+		 * field path is also read as one accessor: embedded structs
+		 * must not be walked as pointers. */
+		struct in6_addr l6, r6;
+
+		BPF_CORE_READ_INTO(&l6, sk, __sk_common.skc_v6_rcv_saddr);
+		BPF_CORE_READ_INTO(&r6, sk, __sk_common.skc_v6_daddr);
+		__builtin_memcpy(laddr, &l6, sizeof(l6));
+		__builtin_memcpy(raddr, &r6, sizeof(r6));
 	}
 }
 

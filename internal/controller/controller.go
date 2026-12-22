@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
@@ -82,29 +83,73 @@ func New(cfg Config, src client.Source, dyn dynamic.Interface, n Notifier, log *
 
 // Run reconciles every Interval until ctx is cancelled.
 func (c *Controller) Run(ctx context.Context) error {
-	t := time.NewTicker(c.cfg.Interval)
+	// During a Helm upgrade the controller, hub and agents roll at the same
+	// time. Do not log warnings immediately when the hub/agents are still
+	// starting: retry quietly for a short grace period until the first
+	// complete reconciliation, then run on the regular interval.
+	backoff := time.Second
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		err := c.runOnce(ctx, true)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			c.log.Warn("reconcile failed", "err", err)
+			break
+		}
+		c.log.Debug("controller waiting for agents and hub", "err", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+		if backoff < 5*time.Second {
+			backoff *= 2
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
+			}
+		}
+	}
+	interval := c.cfg.Interval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		if err := c.RunOnce(ctx); err != nil {
-			c.log.Warn("reconcile failed", "err", err)
-		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
+		}
+		if err := c.runOnce(ctx, false); err != nil {
+			c.log.Warn("reconcile failed", "err", err)
 		}
 	}
 }
 
 // RunOnce evaluates the doctor and reconciles once.
 func (c *Controller) RunOnce(ctx context.Context) error {
+	return c.runOnce(ctx, false)
+}
+
+func (c *Controller) runOnce(ctx context.Context, quiet bool) error {
 	to := c.now()
 	from := to.Add(-c.cfg.Window)
 	snaps, errs := c.src.Snapshots(ctx, from, to, false)
 	for _, e := range errs {
-		c.log.Warn("agent", "err", e)
+		if !quiet {
+			c.log.Warn("agent", "err", e)
+		}
 	}
 	if len(snaps) == 0 {
+		if !quiet && len(errs) > 0 {
+			return fmt.Errorf("no data from agents: %w", errors.Join(errs...))
+		}
 		return fmt.Errorf("no data from agents")
 	}
 	meta, err := c.src.Meta(ctx)

@@ -231,6 +231,8 @@ func (c *dnsCollector) handle(ev *bpf.DnsDnsEvent, msg *dnsparse.Message) {
 	nm.Answered++
 
 	isClient := !egress
+	starting := isClient && a.isStarting(entity)
+	failed := false
 	switch msg.RCode {
 	case "NOERROR":
 		for _, ans := range msg.Answers {
@@ -242,16 +244,23 @@ func (c *dnsCollector) handle(ev *bpf.DnsDnsEvent, msg *dnsparse.Message) {
 			st.NdotsWaste++
 		}
 	default:
+		failed = true
 		nm.Errors++
 		if isClient {
+			fields := map[string]string{"name": pend.name, "rcode": msg.RCode}
+			if starting {
+				fields["latencyUs"] = fmt.Sprint(lat)
+			}
 			a.rec.Add(model.Event{
 				Time: a.clock.wall(ev.Ts), Entity: entity, Type: model.EvDNSFail, Severity: model.SevWarn,
 				Message: fmt.Sprintf("DNS %s %s -> %s (%s)", pend.qtype, pend.name, msg.RCode, time.Duration(lat)*time.Microsecond),
-				Fields:  map[string]string{"name": pend.name, "rcode": msg.RCode},
+				Fields:  fields,
 			})
 		}
 	}
-	if isClient && a.isStarting(entity) {
+	// A failed lookup already has its EvDNSFail event; don't add a second
+	// EvDNSQuery line with the same latency for the same reply.
+	if starting && !failed {
 		a.rec.Add(model.Event{
 			Time: a.clock.wall(ev.Ts), Entity: entity, Type: model.EvDNSQuery,
 			Message: fmt.Sprintf("DNS %s %s -> %s in %s", pend.qtype, pend.name, msg.RCode, (time.Duration(lat) * time.Microsecond).Round(time.Microsecond)),

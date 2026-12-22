@@ -36,6 +36,18 @@ type ProcCapyProcEvent struct {
 	Args         [128]int8
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	ProcMapCapyProcEvents      = "capy_proc_events"
+	ProcProgOnExec             = "on_exec"
+	ProcProgOnExit             = "on_exit"
+	ProcProgOnOom              = "on_oom"
+	ProcProgOnSignal           = "on_signal"
+	ProcVarUnusedCapyProcEvent = "unused_capy_proc_event"
+)
+
 // LoadProc returns the embedded CollectionSpec for Proc.
 func LoadProc() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_ProcBytes)
@@ -56,7 +68,7 @@ func LoadProc() (*ebpf.CollectionSpec, error) {
 //	*ProcMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func LoadProcObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func LoadProcObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := LoadProc()
 	if err != nil {
 		return err

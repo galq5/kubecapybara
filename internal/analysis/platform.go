@@ -14,6 +14,7 @@ type ControlPlaneComponent struct {
 	Endpoint   Endpoint
 	Restarts   int32
 	CPUWait    float64 // share of runnable time waiting for CPU
+	RunQP99    float64 // us, p99 run-queue wait
 	Throttled  float64
 	MemPct     float64
 	DiskP99    float64 // us
@@ -61,6 +62,7 @@ func ControlPlane(v *View) []ControlPlaneComponent {
 		if sc := s.Sched; sc != nil {
 			q := float64(sc.OffNs[model.StateRunQ])
 			c.CPUWait = ratio(q, q+float64(sc.OnCPUNs))
+			c.RunQP99 = sc.RunQ.P99()
 		}
 		if r := s.Res; r != nil {
 			c.Throttled = ratio(float64(r.Throttled), float64(r.Periods))
@@ -86,8 +88,12 @@ func ControlPlane(v *View) []ControlPlaneComponent {
 		if c.Restarts > 0 {
 			c.Problems = append(c.Problems, fmt.Sprintf("%d restarts", c.Restarts))
 		}
-		if c.CPUWait > 0.1 {
-			c.Problems = append(c.Problems, "waits for CPU "+Pct(c.CPUWait))
+		// The runnable-wait share is high for a mostly sleeping pod even
+		// when its absolute scheduling delay is tiny (a 0.007-core CoreDNS
+		// with 200us run-queue p99 reported 30% "waiting for CPU"). Only
+		// call it degraded when the p99 run-queue delay is meaningful too.
+		if c.CPUWait > 0.1 && c.RunQP99 >= v.th("cpu-runqueue-p99-ms")*1e3 {
+			c.Problems = append(c.Problems, fmt.Sprintf("waits for CPU %s (run queue p99 %s)", Pct(c.CPUWait), Dur(c.RunQP99)))
 		}
 		if c.Throttled > 0.1 {
 			c.Problems = append(c.Problems, "CPU throttled "+Pct(c.Throttled))
@@ -119,7 +125,7 @@ func ControlPlane(v *View) []ControlPlaneComponent {
 }
 
 func ruleControlPlane(v *View) []Finding {
-	var lines []string
+	var lines, subj []string
 	sev := SevWarn
 	for _, c := range ControlPlane(v) {
 		if len(c.Problems) == 0 {
@@ -129,37 +135,47 @@ func ruleControlPlane(v *View) []Finding {
 			sev = SevCrit
 		}
 		lines = append(lines, fmt.Sprintf("%s %s: %s", c.Role, c.Endpoint.Display(), strings.Join(c.Problems, ", ")))
+		addSubject(&subj, c.Endpoint.ID)
 	}
 	if len(lines) == 0 {
 		return nil
 	}
-	return []Finding{{Severity: sev, Category: "control-plane", Title: "control plane components degraded", Detail: top(lines, 10),
+	return []Finding{{Severity: sev, Category: "control-plane", Title: "control plane components degraded", Detail: top(lines, 10), Subjects: top(subj, 10),
 		Hint:  "a slow etcd or starved API server slows down every kubectl, controller and deploy: give them dedicated CPU and fast disks; for cluster DNS see `kubectl capybara dns`",
 		Score: float64(len(lines))}}
 }
 
 func ruleNodeNetwork(v *View) []Finding {
 	var lines []string
+	subjByLine := map[string][]string{}
+	add := func(n, line string) {
+		lines = append(lines, line)
+		subjByLine[line] = append(subjByLine[line], "node:"+n)
+	}
 	var score float64
 	for _, n := range v.Nodes {
 		s := n.Stats
 		for name, nic := range s.NICs {
-			if bad := nic.RxErrors + nic.TxErrors + nic.RxMissed + nic.RxDropped + nic.TxDropped; bad > 0 {
-				lines = append(lines, fmt.Sprintf("%s/%s: rx errors %d, missed %d, dropped %d; tx errors %d, dropped %d",
+			// generic rx/tx_dropped also count frames the kernel has no
+			// handler for (LLDP and other unhandled protocols), which is
+			// harmless; real losses show up as errors, missed ring slots,
+			// softnet drops or the drop-reason collector.
+			if bad := nic.RxErrors + nic.TxErrors + nic.RxMissed; bad > 0 {
+				add(n.Name, fmt.Sprintf("%s/%s: rx errors %d, missed %d, dropped %d; tx errors %d, dropped %d",
 					n.Name, name, nic.RxErrors, nic.RxMissed, nic.RxDropped, nic.TxErrors, nic.TxDropped))
 				score += float64(bad)
 			}
 		}
 		if s.SoftnetDropped > 0 {
-			lines = append(lines, fmt.Sprintf("%s: %d packets dropped, input backlog full (raise net.core.netdev_max_backlog)", n.Name, s.SoftnetDropped))
+			add(n.Name, fmt.Sprintf("%s: %d packets dropped, input backlog full (raise net.core.netdev_max_backlog)", n.Name, s.SoftnetDropped))
 			score += float64(s.SoftnetDropped)
 		}
 		if v.PerSec(s.SoftnetSqueezed) > 10 {
-			lines = append(lines, fmt.Sprintf("%s: packet processing ran out of budget %s/s (raise net.core.netdev_budget)", n.Name, Rate(v.PerSec(s.SoftnetSqueezed))))
+			add(n.Name, fmt.Sprintf("%s: packet processing ran out of budget %s/s (raise net.core.netdev_budget)", n.Name, Rate(v.PerSec(s.SoftnetSqueezed))))
 			score += v.PerSec(s.SoftnetSqueezed)
 		}
 		if s.NetRxTopShare > 0.6 && s.CPUs >= 4 {
-			lines = append(lines, fmt.Sprintf("%s: %s of receive processing on CPU %d (enable RSS/RPS or irqbalance)", n.Name, Pct(s.NetRxTopShare), s.NetRxCPU))
+			add(n.Name, fmt.Sprintf("%s: %s of receive processing on CPU %d (enable RSS/RPS or irqbalance)", n.Name, Pct(s.NetRxTopShare), s.NetRxCPU))
 			score++
 		}
 	}
@@ -167,6 +183,10 @@ func ruleNodeNetwork(v *View) []Finding {
 		return nil
 	}
 	sort.Strings(lines)
-	return []Finding{{Severity: SevWarn, Category: "network", Title: "node network stack losing packets or saturated", Detail: top(lines, 10),
+	var subj []string
+	for _, line := range top(lines, 10) {
+		addSubject(&subj, subjByLine[line]...)
+	}
+	return []Finding{{Severity: SevWarn, Category: "network", Title: "node network stack losing packets or saturated", Detail: top(lines, 10), Subjects: subj,
 		Hint: "NIC ring overflows and softirq saturation drop packets before any pod sees them: retransmits and latency follow", Score: score}}
 }

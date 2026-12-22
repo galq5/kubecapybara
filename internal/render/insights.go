@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -63,7 +62,7 @@ func SeriesSparks(v *analysis.View, id string, width int) (cpu, mem string) {
 
 // Rightsize prints sizing recommendations.
 func Rightsize(w io.Writer, st Style, v *analysis.View, f Filter, price analysis.Pricing) {
-	rows := analysis.Rightsize(v, price)
+	rows := FilterRightsize(analysis.Rightsize(v, price), f)
 	if len(rows) == 0 {
 		Note(w, st, "no pods with Kubernetes metadata in this window")
 		return
@@ -77,9 +76,6 @@ func Rightsize(w io.Writer, st Style, v *analysis.View, f Filter, price analysis
 		Right: map[int]bool{2: true, 3: true, 4: true, 5: true, 6: true, 7: true, 8: true, 9: true, 10: true, 11: true}, MaxCol: 52}
 	var total float64
 	for _, r := range rows {
-		if !f.match(r.Workload) || (f.Namespace != "" && !strings.HasPrefix(r.Workload, f.Namespace+"/")) {
-			continue
-		}
 		peak := fmt.Sprintf("%.0fm", r.CPUPeak)
 		if !r.PeakKnown {
 			peak += "*"
@@ -228,15 +224,12 @@ func NodeHeatmap(w io.Writer, st Style, v *analysis.View) {
 
 // Services prints how evenly Services spread load over their backends.
 func Services(w io.Writer, st Style, v *analysis.View, f Filter) {
-	sbs := analysis.ServiceBalances(v)
+	sbs := FilterServiceBalances(analysis.ServiceBalances(v), f)
 	if len(sbs) == 0 {
 		Note(w, st, "no Service with two or more active backends in this window")
 		return
 	}
 	for _, sb := range sbs {
-		if !f.match(sb.Service) || (f.Namespace != "" && !strings.HasPrefix(sb.Service, f.Namespace+"/")) {
-			continue
-		}
 		unit := "new connections"
 		if sb.ByBytes {
 			unit = "bytes (few new connections: long-lived)"
@@ -323,61 +316,24 @@ func HistBars(w io.Writer, st Style, h model.Hist) {
 // waiting for them. Replicas of a workload run the same statements, so
 // their rows are merged unless perPod is set.
 func DB(w io.Writer, st Style, v *analysis.View, f Filter, perPod bool) {
-	type row struct {
-		name string
-		q    *model.DBQuery
-		pods map[string]bool
-	}
-	by := map[string]*row{}
-	var rows []*row
-	for _, e := range v.Entities {
-		if !f.ns(e.Endpoint) {
-			continue
-		}
-		name := e.Endpoint.WorkloadKey()
-		if perPod {
-			name = e.Endpoint.Display()
-		}
-		for _, q := range e.Stats.DB {
-			if !f.match(name, e.Endpoint.Display(), q.Query, q.Proto) {
-				continue
-			}
-			k := name + "\x00" + q.Proto + "|" + q.Query
-			r, ok := by[k]
-			if !ok {
-				r = &row{name: name, q: &model.DBQuery{Proto: q.Proto, Query: q.Query}, pods: map[string]bool{}}
-				by[k] = r
-				rows = append(rows, r)
-			}
-			r.q.Merge(q)
-			r.pods[e.ID] = true
-		}
-	}
+	rows := DBRows(v, f, perPod)
 	if len(rows) == 0 {
 		Note(w, st, "no database requests observed (plaintext Postgres, MySQL, Redis, Cassandra, Kafka, MongoDB, Memcached; agent --l7; TLS connections are not visible)")
 		return
 	}
-	// rank by total time spent waiting for the statement
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].q.Lat.Sum != rows[j].q.Lat.Sum {
-			return rows[i].q.Lat.Sum > rows[j].q.Lat.Sum
-		}
-		return rows[i].name+rows[i].q.Query < rows[j].name+rows[j].q.Query
-	})
 	t := &Table{Headers: []string{"CLIENT", "PODS", "DB", "STATEMENT", "QPS", "ERRORS", "p50", "p99", "TIME/s"},
 		Right: map[int]bool{1: true, 4: true, 5: true, 6: true, 7: true, 8: true}, MaxCol: 70}
 	for _, r := range rows {
-		q := r.q
-		errs := analysis.Pct(float64(q.Errors) / float64(q.Count))
-		if q.Errors > 0 {
+		errs := analysis.Pct(r.ErrorRate)
+		if r.Errors > 0 {
 			errs = st.Warn(errs)
 		}
-		p99 := analysis.Dur(q.Lat.P99())
-		if q.Lat.P99() > 500e3 {
+		p99 := analysis.Dur(r.P99Us)
+		if r.P99Us > 500e3 {
 			p99 = st.Warn(p99)
 		}
-		t.AddRow(r.name, fmt.Sprint(len(r.pods)), q.Proto, q.Query, analysis.Rate(v.PerSec(q.Count)), errs,
-			analysis.Dur(q.Lat.P50()), p99, analysis.Dur(float64(q.Lat.Sum)/v.Seconds()))
+		t.AddRow(r.Client, fmt.Sprint(r.Pods), r.DB, r.Statement, analysis.Rate(r.QPS), errs,
+			analysis.Dur(r.P50Us), p99, analysis.Dur(r.TimePerSecUs))
 	}
 	if perPod {
 		t.dropColumn(1)
@@ -388,43 +344,27 @@ func DB(w io.Writer, st Style, v *analysis.View, f Filter, perPod bool) {
 
 // Files prints slow file operations per pod.
 func Files(w io.Writer, st Style, v *analysis.View, f Filter) {
-	type row struct {
-		e  *analysis.EntityView
-		fs *model.FileStats
-	}
-	var rows []row
-	for _, e := range v.Entities {
-		if !f.ns(e.Endpoint) {
-			continue
-		}
-		for _, x := range e.Stats.Files {
-			if f.match(e.Endpoint.Display(), x.Path, x.FSType) {
-				rows = append(rows, row{e, x})
-			}
-		}
-	}
+	rows := FileRows(v, f)
 	if len(rows) == 0 {
 		Note(w, st, "no slow file operations (agent --files, threshold --file-threshold)")
 		return
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].fs.WaitNs > rows[j].fs.WaitNs })
 	t := &Table{Headers: []string{"POD", "FILE", "FS", "SLOW OPS", "READ/WRITE/FSYNC", "WAITED", "MAX"},
 		Right: map[int]bool{3: true, 5: true, 6: true}, MaxCol: 64}
 	for _, r := range rows {
-		x := r.fs
-		mx := analysis.Dur(float64(x.MaxNs) / 1e3)
-		if x.MaxNs > 500e6 {
+		mx := analysis.Dur(r.MaxUs)
+		if r.MaxUs > 500e3 {
 			mx = st.Warn(mx)
 		}
-		t.AddRow(r.e.Endpoint.Display(), x.Path, x.FSType, fmt.Sprint(x.Ops()), fmt.Sprintf("%d/%d/%d", x.Reads, x.Writes, x.Fsyncs),
-			analysis.Dur(float64(x.WaitNs)/1e3), mx)
+		t.AddRow(r.Pod, r.Path, r.FSType, fmt.Sprint(r.Reads+r.Writes+r.Fsyncs),
+			fmt.Sprintf("%d/%d/%d", r.Reads, r.Writes, r.Fsyncs), analysis.Dur(r.WaitUs), mx)
 	}
 	t.Render(w, st)
 }
 
 // Outliers prints replicas much worse than their siblings.
 func Outliers(w io.Writer, st Style, v *analysis.View, f Filter) {
-	outs := analysis.Outliers(v)
+	outs := FilterOutliers(analysis.Outliers(v), f)
 	if len(outs) == 0 {
 		Note(w, st, "no outlier replicas (workloads need 3+ active pods)")
 		return
@@ -432,11 +372,8 @@ func Outliers(w io.Writer, st Style, v *analysis.View, f Filter) {
 	t := &Table{Headers: []string{"WORKLOAD", "POD", "NODE", "METRIC", "POD VALUE", "SIBLINGS (MEDIAN)", "×"},
 		Right: map[int]bool{4: true, 5: true, 6: true}, MaxCol: 48}
 	for _, o := range outs {
-		if !f.match(o.Workload, o.Pod.Display(), o.Metric) || !f.ns(o.Pod) {
-			continue
-		}
 		t.AddRow(o.Workload, o.Pod.Display(), o.Pod.Node, o.Metric, st.Warn(o.Format(o.Value)),
-			fmt.Sprintf("%s (%d)", o.Format(o.Median), o.Siblings), fmt.Sprintf("%.1f", o.Factor()))
+			fmt.Sprintf("%s (%d)", o.Format(o.Median), o.Siblings), o.FactorString())
 	}
 	t.Render(w, st)
 	for n, wls := range analysis.OutlierNodes(outs) {
@@ -538,7 +475,7 @@ func Incident(w io.Writer, st Style, items []analysis.TimelineItem) {
 		case model.SevWarn:
 			text = st.Warn(text)
 		}
-		fmt.Fprintf(w, "%s %s %-40s %s\n", it.Time.Format("15:04:05"), kind, truncate(it.Subject, 40), text)
+		fmt.Fprintf(w, "%s %s %-40s %s\n", it.Time.UTC().Format("15:04:05"), kind, truncate(it.Subject, 40), text)
 		if it.Cause != "" {
 			fmt.Fprintf(w, "%s %s %s\n", strings.Repeat(" ", 15), st.Accent("↳ likely cause,"), it.Cause)
 		}

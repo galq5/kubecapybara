@@ -74,7 +74,14 @@ func (o *options) cmdEdges() *cobra.Command {
 		Aliases: []string{"net", "network"},
 		Short:   "Pod-to-pod TCP: RTT, connect latency, throughput, retransmits, refused/timeouts",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return r.View.Edges }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
+				edges := render.FilterEdges(r.View, o.filt())
+				render.SortEdges(edges, sortBy)
+				if limit > 0 && len(edges) > limit {
+					edges = edges[:limit]
+				}
+				return edges
+			}, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.Edges(os.Stdout, st, r.View, o.filt(), sortBy, limit)
 				return nil
@@ -130,7 +137,9 @@ func (o *options) cmdDNS() *cobra.Command {
 		Use:   "dns",
 		Short: "DNS latency, failures, ndots waste per client and per DNS server replica",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return analysis.TopDNSNames(r.View, 100) }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
+				return render.FilterDNSNames(analysis.TopDNSNames(r.View, 100), o.filt())
+			}, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.DNS(os.Stdout, st, r.View, o.filt())
 				return nil
@@ -145,7 +154,7 @@ func (o *options) cmdHTTP() *cobra.Command {
 		Use:   "http",
 		Short: "HTTP/1.x rate, errors and latency per route and workload (agent --l7)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return r.View.Entities }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.HTTPRows(r.View, o.filt(), perPod) }, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.HTTP(os.Stdout, st, r.View, o.filt(), perPod)
 				return nil
@@ -162,7 +171,9 @@ func (o *options) cmdNodes() *cobra.Command {
 		Aliases: []string{"neighbors", "noisy"},
 		Short:   "Noisy neighbours per node: who uses and steals CPU, disk and network; conntrack; drops",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return analysis.NodeReports(r.View) }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
+				return render.FilterNodeReports(analysis.NodeReports(r.View), o.filt())
+			}, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.Nodes(os.Stdout, st, r.View, o.filt(), 0)
 				return nil
@@ -182,7 +193,9 @@ func (o *options) cmdEvents() *cobra.Command {
 			for _, t := range types {
 				tm[t] = true
 			}
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return r.View.Events }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
+				return render.FilterEvents(r.View, o.filt(), tm, limit, false)
+			}, func(st render.Style, r *tui.Result) error {
 				render.Events(os.Stdout, st, r.View, o.filt(), tm, limit)
 				return nil
 			})
@@ -365,7 +378,7 @@ func (o *options) cmdSecurity() *cobra.Command {
 		Short: "Exec sessions, shells spawned by apps, undeclared listening ports, internet egress",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
-				return map[string]any{"undeclaredPorts": analysis.UndeclaredPorts(r.View), "egress": analysis.ExternalEgress(r.View)}
+				return map[string]any{"undeclaredPorts": render.FilterUndeclaredPorts(r.View, o.filt()), "egress": render.FilterEgress(r.View, o.filt())}
 			}, func(st render.Style, r *tui.Result) error {
 				render.Security(os.Stdout, st, r.View, o.filt())
 				return nil
@@ -599,7 +612,9 @@ func (o *options) cmdRightsize() *cobra.Command {
 			if f := cmd.Flag("window"); f == nil || !f.Changed {
 				o.window = 6 * time.Hour
 			}
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return analysis.Rightsize(r.View, price) }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
+				return render.FilterRightsize(analysis.Rightsize(r.View, price), o.filt())
+			}, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.Rightsize(os.Stdout, st, r.View, o.filt(), price)
 				return nil
@@ -617,7 +632,9 @@ func (o *options) cmdServices() *cobra.Command {
 		Aliases: []string{"svc", "balance"},
 		Short:   "How evenly each Service spreads connections over its backends",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return analysis.ServiceBalances(r.View) }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
+				return render.FilterServiceBalances(analysis.ServiceBalances(r.View), o.filt())
+			}, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.Services(os.Stdout, st, r.View, o.filt())
 				return nil
@@ -649,7 +666,7 @@ func (o *options) cmdDB() *cobra.Command {
 		Aliases: []string{"queries", "sql"},
 		Short:   "Slowest and failing database statements per workload: Postgres, MySQL, Redis, Cassandra, Kafka, MongoDB, Memcached (agent --l7, plaintext only)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return r.View.Entities }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.DBRows(r.View, o.filt(), perPod) }, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.DB(os.Stdout, st, r.View, o.filt(), perPod)
 				return nil
@@ -680,7 +697,7 @@ func (o *options) cmdFiles() *cobra.Command {
 		Use:   "files",
 		Short: "Which files pods wait on: slow reads, writes and fsyncs with filesystem type (agent --files)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return r.View.Entities }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.FileRows(r.View, o.filt()) }, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.Files(os.Stdout, st, r.View, o.filt())
 				return nil
@@ -698,7 +715,9 @@ func (o *options) cmdOutliers() *cobra.Command {
 			if f := cmd.Flag("window"); f == nil || !f.Changed {
 				o.window = 5 * time.Minute
 			}
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return analysis.Outliers(r.View) }, func(st render.Style, r *tui.Result) error {
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
+				return render.FilterOutliers(analysis.Outliers(r.View), o.filt())
+			}, func(st render.Style, r *tui.Result) error {
 				render.Header(os.Stdout, st, r.View, o.src.Describe())
 				render.Outliers(os.Stdout, st, r.View, o.filt())
 				return nil
@@ -778,7 +797,10 @@ func (o *options) cmdIncident() *cobra.Command {
 			if steps < 3 {
 				steps = 3
 			}
-			to := time.Now()
+			// All timeline sources (Kubernetes, agents, metric buckets)
+			// must share one location; otherwise events render out of order
+			// and local buckets appear ahead of UTC events by the UTC offset.
+			to := time.Now().UTC()
 			from := to.Add(-since)
 			o.window = since
 			whole, err := o.load(ctx, false)
@@ -829,7 +851,7 @@ func (o *options) cmdIncident() *cobra.Command {
 				return o.jsonOut(os.Stdout, items)
 			}
 			st := o.style()
-			fmt.Printf("%s %s → %s (%d steps of %s)\n\n", st.Title("incident timeline"), from.Format("15:04:05"), to.Format("15:04:05"), len(vs), step.Round(time.Second))
+			fmt.Printf("%s %s → %s (%d steps of %s)\n\n", st.Title("incident timeline"), from.UTC().Format("15:04:05"), to.UTC().Format("15:04:05"), len(vs), step.Round(time.Second))
 			render.Incident(os.Stdout, st, items)
 			return nil
 		},
