@@ -87,7 +87,7 @@ the `bpf` CI job.
   (`deploy/kubernetes/capybara.yaml`) when you add a flag or change behaviour
   users see.
 * By contributing you agree that your work is licensed under the
-  [Apache License 2.0](LICENSE); the eBPF C sources are dual licensed
+  [MIT License](LICENSE); the eBPF C sources are dual licensed
   `GPL-2.0-only OR BSD-2-Clause`, as their SPDX headers say.
 
 ## Security issues

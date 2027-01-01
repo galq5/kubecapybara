@@ -32,6 +32,8 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=raw,value=latest
+          labels: |
+            org.opencontainers.image.licenses=MIT
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -76,6 +78,9 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --title "$GITHUB_REF_NAME"
 
   chart:
+    # The chart points at the image with the same version, so never publish it
+    # when the image build failed.
+    needs: image
     runs-on: ubuntu-24.04
     permissions:
       contents: read

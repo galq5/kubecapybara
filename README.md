@@ -324,8 +324,8 @@ controller:
 
 `git tag v0.1.0 && git push --tags` runs `.github/workflows/release.yml`: it
 pushes the agent image to `ghcr.io/<owner>/kubecapybara-agent` (it also
-contains `/capybara-controller` and `/capybara-hub`), attaches CLI, controller and hub binaries to a GitHub release and pushes the chart to
-`oci://ghcr.io/<owner>/charts`. For a private repository the image is private:
+contains `/capybara-controller` and `/capybara-hub`), attaches CLI, controller and hub binaries to a GitHub release and, once the image is published, pushes the chart to
+`oci://ghcr.io/<owner>/charts`. Artifact Hub indexes the chart from there. For a private repository the image is private:
 create a pull secret (`kubectl create secret docker-registry ghcr
 --docker-server=ghcr.io --docker-username=<user> --docker-password=<PAT with
 read:packages>`) and set `imagePullSecrets[0].name=ghcr`, or make the package
@@ -450,6 +450,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and change the
 eBPF programs, and [SECURITY.md](SECURITY.md) for how to report a
 vulnerability and what the agent exposes.
 
-kubecapybara is licensed under the [Apache License 2.0](LICENSE). The eBPF
+kubecapybara is licensed under the [MIT License](LICENSE). The eBPF
 programs in `bpf/` are dual licensed `GPL-2.0-only OR BSD-2-Clause` (the kernel
 requires a GPL-compatible license for the helpers they use).

@@ -8,3 +8,23 @@ home: https://github.com/galq5/kubecapybara
 sources:
   - https://github.com/galq5/kubecapybara
 keywords: [ebpf, observability, networking, dns, latency, kubectl-plugin]
+maintainers:
+  - name: galq5
+    url: https://github.com/galq5
+annotations:
+  artifacthub.io/license: MIT
+  artifacthub.io/category: monitoring-logging
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://github.com/galq5/kubecapybara/blob/main/README.md
+    - name: support
+      url: https://github.com/galq5/kubecapybara/issues
+  artifacthub.io/screenshots: |
+    - title: Overview
+      url: https://raw.githubusercontent.com/galq5/kubecapybara/main/docs/screens/overview.png
+    - title: One problem in full
+      url: https://raw.githubusercontent.com/galq5/kubecapybara/main/docs/screens/problem.png
+    - title: Pod detail
+      url: https://raw.githubusercontent.com/galq5/kubecapybara/main/docs/screens/pod-detail.png
+    - title: Network
+      url: https://raw.githubusercontent.com/galq5/kubecapybara/main/docs/screens/network.png
