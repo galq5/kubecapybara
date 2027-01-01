@@ -5,12 +5,14 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
 
 	"github.com/galq5/kubecapybara/internal/cgroups"
 )
@@ -101,6 +103,65 @@ func TestLiveInterimResponse(t *testing.T) {
 	for _, k := range []string{"client POST /separate", "server POST /separate", "client POST /together", "server POST /together"} {
 		if got[k] != 1 {
 			t.Errorf("%s: %d failed requests, want 1", k, got[k])
+		}
+	}
+}
+
+// TestLiveWriteOnEveryCPU: a write is seen whichever CPU it runs on. Linux 7.0
+// runs the program only on CPUs that have a perf event for it.
+func TestLiveWriteOnEveryCPU(t *testing.T) {
+	a := liveAgent(t)
+	c := &httpCollector{}
+	if err := c.Start(a); err != nil {
+		t.Skipf("cannot trace HTTP on this kernel: %v", err)
+	}
+	defer c.Close()
+
+	// The thread is not unlocked, so it ends with the test instead of going
+	// back to the scheduler pinned to one CPU.
+	runtime.LockOSThread()
+	var allowed unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &allowed); err != nil {
+		t.Fatal(err)
+	}
+	var want uint64
+	for cpu := 0; cpu < len(allowed)*64; cpu++ {
+		if !allowed.IsSet(cpu) {
+			continue
+		}
+		var one unix.CPUSet
+		one.Set(cpu)
+		if err := unix.SchedSetaffinity(0, &one); err != nil {
+			t.Fatal(err)
+		}
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 4096)
+		_, _ = unix.Write(fds[0], []byte("GET /everycpu HTTP/1.1\r\n\r\n"))
+		_, _ = unix.Read(fds[1], buf)
+		_, _ = unix.Write(fds[1], []byte("HTTP/1.1 204 No Content\r\n\r\n"))
+		_, _ = unix.Read(fds[0], buf)
+		_ = unix.Close(fds[0])
+		_ = unix.Close(fds[1])
+		want++
+	}
+
+	got := map[string]uint64{}
+	for i := 0; i < 100 && (got["client GET /everycpu"] < want || got["server GET /everycpu"] < want); i++ {
+		time.Sleep(20 * time.Millisecond)
+		w := NewWindow(time.Now(), time.Now())
+		c.Collect(w)
+		for _, e := range w.Entities {
+			for k, ep := range e.HTTP {
+				got[k] += ep.Count
+			}
+		}
+	}
+	for _, k := range []string{"client GET /everycpu", "server GET /everycpu"} {
+		if got[k] != want {
+			t.Errorf("%s: %d requests seen, want one on each of %d CPUs", k, got[k], want)
 		}
 	}
 }
