@@ -1,0 +1,4 @@
+# Proves to Artifact Hub that this repository controls the published chart,
+# which enables the "Verified publisher" label. Pushed to the chart's registry
+# repository by .github/workflows/artifacthub.yml.
+repositoryID: 89edcaed-a801-4775-a5bd-86d38580b4d3

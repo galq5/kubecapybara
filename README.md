@@ -325,7 +325,8 @@ controller:
 `git tag v0.1.0 && git push --tags` runs `.github/workflows/release.yml`: it
 pushes the agent image to `ghcr.io/<owner>/kubecapybara-agent` (it also
 contains `/capybara-controller` and `/capybara-hub`), attaches CLI, controller and hub binaries to a GitHub release and, once the image is published, pushes the chart to
-`oci://ghcr.io/<owner>/charts`. Artifact Hub indexes the chart from there. For a private repository the image is private:
+`oci://ghcr.io/<owner>/charts`. Artifact Hub indexes the chart from there;
+`charts/artifacthub-repo.yml` proves that this repository owns it (Verified publisher). For a private repository the image is private:
 create a pull secret (`kubectl create secret docker-registry ghcr
 --docker-server=ghcr.io --docker-username=<user> --docker-password=<PAT with
 read:packages>`) and set `imagePullSecrets[0].name=ghcr`, or make the package
