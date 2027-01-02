@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"net/netip"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -82,18 +83,27 @@ func argsString[T int8 | uint8](b []T) string {
 
 // clock converts kernel monotonic timestamps (bpf_ktime_get_ns) to wall time.
 type clock struct {
-	offset time.Duration // wall - mono
+	offset atomic.Int64 // wall - mono, ns
 }
 
-func newClock() clock {
-	var ts unix.Timespec
-	_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts)
-	mono := time.Duration(ts.Nano())
-	return clock{offset: time.Duration(time.Now().UnixNano()) - mono}
+func newClock() *clock {
+	c := &clock{}
+	c.sync(time.Now())
+	return c
 }
 
-func (c clock) wall(ktimeNs uint64) time.Time {
-	return time.Unix(0, int64(time.Duration(ktimeNs)+c.offset))
+// sync follows the wall clock: a node often sets it after the agent was
+// started. Differences as small as those of two measurements are left alone,
+// they would change the order of events.
+func (c *clock) sync(now time.Time) {
+	offset := now.UnixNano() - int64(monoNow())
+	if d := offset - c.offset.Load(); d > int64(time.Millisecond) || d < -int64(time.Millisecond) {
+		c.offset.Store(offset)
+	}
+}
+
+func (c *clock) wall(ktimeNs uint64) time.Time {
+	return time.Unix(0, int64(ktimeNs)+c.offset.Load())
 }
 
 func monoNow() uint64 {

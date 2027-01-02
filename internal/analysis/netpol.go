@@ -83,6 +83,11 @@ func suggestNetworkPolicy(v *View, ns, workload string, partial bool) (string, e
 			ids["pod:"+p.UID] = true
 		}
 	}
+	for uid, g := range v.Meta.Gone { // replaced by a rollout: the same traffic
+		if g.Pod.Namespace == ns && len(pods) > 0 && g.Pod.Workload == pods[0].Workload {
+			ids["pod:"+uid] = true
+		}
+	}
 	if len(pods) == 0 {
 		return "", fmt.Errorf("no pods found for workload %q in namespace %s", workload, ns)
 	}
@@ -158,9 +163,11 @@ func suggestNetworkPolicy(v *View, ns, workload string, partial bool) (string, e
 		number := intstr.FromInt32(int32(port))
 		switch ep.Kind {
 		case KindPod:
-			p := v.Meta.Pods[strings.TrimPrefix(ep.ID, "pod:")]
-			if p == nil {
-				notes = append(notes, fmt.Sprintf("%s on port %d is not covered: that pod no longer exists", ep.Display(), port))
+			// one that was deleted may come back: the next run of a CronJob
+			uid := strings.TrimPrefix(ep.ID, "pod:")
+			p := v.Meta.Pod(uid)
+			if p == nil || (v.Meta.Pods[uid] == nil && !p.HostNetwork && len(stableLabels(v.Meta, p)) == 0) {
+				uncovered = append(uncovered, fmt.Sprintf("%s:%d (a deleted pod whose labels are not known)", ep.Display(), port))
 				return nil
 			}
 			if p.HostNetwork {

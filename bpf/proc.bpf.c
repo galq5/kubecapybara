@@ -9,6 +9,9 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
+#define SIGCHLD 17
+#define SI_USER 0
+
 #define EV_EXEC 1
 #define EV_EXIT 2
 #define EV_SIGNAL 3
@@ -31,7 +34,8 @@ struct capy_proc_event {
 	__u32 target_pid;
 	__u32 target_ns_pid;
 	__u8 tty;
-	__u8 _pad[7];
+	__u8 handled; /* signal: the process has a handler for it */
+	__u8 _pad[6];
 	char comm[16];
 	char pcomm[16];
 	char tcomm[16];
@@ -115,16 +119,36 @@ int BPF_PROG(on_exit, struct task_struct *p)
 	return 0;
 }
 
+/* Whether a signal was sent with kill(), and not by a timer or the kernel:
+ * then whatever runs on this CPU has nothing to do with it. */
+static __always_inline int by_kill(struct kernel_siginfo *info)
+{
+	/* instead of a pointer: 0 from a process (on Linux 7.4 kill() comes
+	 * with it), 1 from the kernel */
+	if ((unsigned long)info <= 1)
+		return !info;
+	return BPF_CORE_READ(info, si_code) == SI_USER;
+}
+
 SEC("tp_btf/signal_generate")
 int BPF_PROG(on_signal, int sig, struct kernel_siginfo *info, struct task_struct *task, int group, int result)
 {
 	struct capy_proc_event *ev;
 
-	/* SIGILL SIGABRT SIGBUS SIGFPE SIGKILL SIGSEGV SIGTERM */
-	if (sig != 4 && sig != 6 && sig != 7 && sig != 8 && sig != 9 && sig != 11 && sig != 15)
-		return 0;
 	if (result != 0) /* only delivered signals */
 		return 0;
+	/* SIGILL SIGABRT SIGBUS SIGFPE SIGKILL SIGSEGV SIGTERM */
+	if (sig != 4 && sig != 6 && sig != 7 && sig != 8 && sig != 9 && sig != 11 && sig != 15) {
+		/* An image can ask to be stopped with any other one: SIGINT,
+		 * SIGQUIT (nginx), SIGWINCH (httpd), SIGRTMIN+3 (systemd). That
+		 * is one sent with kill() from outside the container to its
+		 * PID 1. */
+		if (sig < 1 || sig > 64 || sig == SIGCHLD || !by_kill(info))
+			return 0;
+		if (task_ns_pid(task) != 1 || BPF_CORE_READ(task, tgid) == 1 ||
+		    task_cgroup_id(task) == bpf_get_current_cgroup_id())
+			return 0;
+	}
 	ev = new_event(EV_SIGNAL);
 	if (!ev)
 		return 0;
@@ -133,6 +157,8 @@ int BPF_PROG(on_signal, int sig, struct kernel_siginfo *info, struct task_struct
 	ev->target_ns_pid = task_ns_pid(task);
 	ev->target_cgroup = task_cgroup_id(task);
 	BPF_CORE_READ_STR_INTO(&ev->tcomm, task, comm);
+	/* 0 is SIG_DFL and 1 SIG_IGN; sig is 1 to 64 */
+	ev->handled = (unsigned long)BPF_CORE_READ(task, sighand, action[(sig - 1) & 63].sa.sa_handler) > 1;
 	bpf_ringbuf_submit(ev, 0);
 	return 0;
 }

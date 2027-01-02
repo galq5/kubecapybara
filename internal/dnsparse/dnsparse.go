@@ -6,6 +6,7 @@ package dnsparse
 import (
 	"errors"
 	"net/netip"
+	"regexp"
 	"strings"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -115,9 +116,15 @@ func IsSearchExpansion(name, clusterDomain string) bool {
 	rest := strings.TrimSuffix(name, "."+cd)
 	switch {
 	case strings.HasSuffix(rest, ".svc"):
-		// <x>.<ns>.svc -> legit service lookups have exactly <svc>.<ns>
+		// <x>.<ns>.svc -> lookups of a Service have exactly <svc>.<ns>
 		rest = strings.TrimSuffix(rest, ".svc")
+		if strings.HasPrefix(rest, "_") { // a named port: _http._tcp.<svc>.<ns>
+			return false
+		}
 		labels := strings.Split(rest, ".")
+		if len(labels) == 3 && ordinal.MatchString(labels[0]) && labels[1] != labels[2] && !looksLikeTLD(labels[1]) && !looksLikeTLD(labels[2]) {
+			return false // a pod of a StatefulSet: <svc>-0.<svc>.<ns>
+		}
 		if len(labels) >= 3 {
 			return true
 		}
@@ -132,6 +139,8 @@ func IsSearchExpansion(name, clusterDomain string) bool {
 		return strings.Contains(rest, ".")
 	}
 }
+
+var ordinal = regexp.MustCompile(`-[0-9]+$`)
 
 // Only TLDs that are implausible as namespace names: lookups of missing
 // services in namespaces such as "app", "dev" or "internal" ("api.app.svc...")

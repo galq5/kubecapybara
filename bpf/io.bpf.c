@@ -78,8 +78,12 @@ static __always_inline int bio_queue(struct bio *bio)
 	 * and zone management carries no data. Zone appends (zoned devices
 	 * only, numbered differently across kernels) are left out as well.
 	 */
-	if (op != REQ_OP_READ && op != REQ_OP_WRITE)
+	if (op != REQ_OP_READ && op != REQ_OP_WRITE) {
+		/* Of an earlier bio at this address that was merged into another
+		 * request: nobody else would have removed it. */
+		bpf_map_delete_elem(&bios, &key);
 		return 0;
+	}
 	st.ts = bpf_ktime_get_ns();
 	st.cgroup = bpf_get_current_cgroup_id();
 	st.bytes = BPF_CORE_READ(bio, bi_iter.bi_size);
@@ -110,13 +114,18 @@ int BPF_PROG(on_rq_complete, struct request *rq, blk_status_t error, unsigned in
 	__u64 key = (__u64)BPF_CORE_READ(rq, bio);
 	struct bio_start *st;
 	struct cg_io *io;
-	__u32 zero = 0;
+	__u32 zero = 0, op;
 
 	if (!key)
 		return 0;
 	st = bpf_map_lookup_elem(&bios, &key);
 	if (!st)
 		return 0;
+	op = BPF_CORE_READ(rq, cmd_flags) & REQ_OP_MASK;
+	if (op != REQ_OP_READ && op != REQ_OP_WRITE) {
+		bpf_map_delete_elem(&bios, &key);
+		return 0;
+	}
 	io = bpf_map_lookup_elem(&io_stats, &st->cgroup);
 	if (!io) {
 		struct cg_io *z = bpf_map_lookup_elem(&zero_io, &zero);

@@ -91,15 +91,11 @@ func FilterServiceBalances(sbs []analysis.ServiceBalance, f Filter) []analysis.S
 	return out
 }
 
-// FilterDNSNames keeps top DNS name rows whose name or client matches a filter.
-func FilterDNSNames(names []analysis.DNSNameStat, f Filter) []analysis.DNSNameStat {
-	out := make([]analysis.DNSNameStat, 0)
-	for _, n := range names {
-		if f.match(n.Name, n.Entity) {
-			out = append(out, n)
-		}
-	}
-	return out
+// FilterDNSNames returns the most queried DNS names of those whose name or
+// client matches a filter, at most limit.
+func FilterDNSNames(v *analysis.View, f Filter, limit int) []analysis.DNSNameStat {
+	out := filter(analysis.TopDNSNames(v, 0), func(n analysis.DNSNameStat) bool { return f.match(n.Name, n.Entity) })
+	return out[:min(len(out), limit)]
 }
 
 // FilterOutliers keeps outlier rows matching the workload/pod/metric filter.
@@ -124,4 +120,75 @@ func FilterRightsize(rows []analysis.RightsizeRow, f Filter) []analysis.Rightsiz
 		out = append(out, r)
 	}
 	return out
+}
+
+// filter returns the rows to keep: never nil, which JSON shows as null.
+func filter[T any](rows []T, keep func(T) bool) []T {
+	out := make([]T, 0, len(rows))
+	for _, r := range rows {
+		if keep(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// inNS reports whether a workload ("namespace/Kind/name") is in the
+// namespace of the filter.
+func (f Filter) inNS(workload string) bool {
+	return f.Namespace == "" || strings.HasPrefix(workload, f.Namespace+"/")
+}
+
+// FilterFindings keeps the findings about what matches a filter.
+func FilterFindings(fs []analysis.Finding, f Filter) []analysis.Finding {
+	return filter(fs, func(fd analysis.Finding) bool { return MatchFinding(fd, f) })
+}
+
+// FilterOOMRisks returns the pods about to reach a memory limit that match a
+// filter.
+func FilterOOMRisks(v *analysis.View, f Filter) []analysis.OOMRisk {
+	return filter(analysis.OOMRisks(v), func(r analysis.OOMRisk) bool { return f.ns(r.Endpoint) && f.match(r.Name()) })
+}
+
+// FilterVoIP returns the SIP and RTP statistics of pods matching a filter.
+func FilterVoIP(v *analysis.View, f Filter) []analysis.VoIPRow {
+	return filter(analysis.VoIP(v), func(r analysis.VoIPRow) bool {
+		return f.ns(r.Endpoint) && f.match(r.Endpoint.Display(), r.UserAgent)
+	})
+}
+
+// FilterPools keeps connection pools whose client or dependency matches.
+func FilterPools(pools []analysis.Pool, f Filter) []analysis.Pool {
+	return filter(pools, func(p analysis.Pool) bool { return f.match(p.Client, p.Server) && f.inNS(p.Client) })
+}
+
+// FilterControlPlane returns the control plane components matching a filter.
+func FilterControlPlane(v *analysis.View, f Filter) []analysis.ControlPlaneComponent {
+	return filter(analysis.ControlPlane(v), func(c analysis.ControlPlaneComponent) bool {
+		return f.match(c.Role, c.Endpoint.Display(), c.Endpoint.Node)
+	})
+}
+
+// FilterGroupCosts keeps the costs of matching namespaces (or teams, by).
+func FilterGroupCosts(groups []analysis.GroupCost, by string, f Filter) []analysis.GroupCost {
+	return filter(groups, func(g analysis.GroupCost) bool {
+		return f.match(g.Group) && (f.Namespace == "" || by != "namespace" || g.Group == f.Namespace)
+	})
+}
+
+// FilterCrossZone keeps cross-zone traffic from or to matching workloads.
+func FilterCrossZone(costs []analysis.ZoneCost, f Filter) []analysis.ZoneCost {
+	return filter(costs, func(c analysis.ZoneCost) bool {
+		return f.match(c.Client, c.Server) && (f.inNS(c.Client) || f.inNS(c.Server))
+	})
+}
+
+// FilterMapEdges keeps dependencies from or to matching workloads.
+func FilterMapEdges(edges []analysis.MapEdge, f Filter) []analysis.MapEdge {
+	return filter(edges, func(e analysis.MapEdge) bool { return f.match(e.From, e.To) })
+}
+
+// FilterTimeline keeps the items of an incident that match a filter.
+func FilterTimeline(items []analysis.TimelineItem, f Filter) []analysis.TimelineItem {
+	return filter(items, func(it analysis.TimelineItem) bool { return f.match(it.Subject, it.Text, it.Cause) })
 }

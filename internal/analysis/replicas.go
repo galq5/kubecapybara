@@ -10,6 +10,7 @@ import (
 
 	"sigs.k8s.io/yaml"
 
+	"github.com/galq5/kubecapybara/internal/k8smeta"
 	"github.com/galq5/kubecapybara/internal/model"
 )
 
@@ -293,23 +294,21 @@ func (s SLOStatus) Burn() float64 { return max(s.AvailBurn, s.LatencyBurn) }
 func (s SLOStatus) BaseBurn() float64 { return max(s.BaseAvailBurn, s.BaseLatBurn) }
 
 func sloPods(v *View, s SLO) []string {
-	pods := map[string]bool{}
+	var svc *k8smeta.Service
 	if s.Service != "" {
 		ns, name, _ := strings.Cut(s.Service, "/")
-		if svc := v.Meta.Service(ns, name); svc != nil {
-			for _, p := range v.Meta.PodsOfService(svc) {
-				pods["pod:"+p.UID] = true
-			}
-		}
+		svc = v.Meta.Service(ns, name)
 	}
-	for _, e := range v.PodEntities() {
-		if e.Pod != nil && s.Workload != "" && e.Pod.Namespace+"/"+e.Pod.Workload == s.Workload {
-			pods[e.ID] = true
+	var out []string
+	for id := range v.Entities {
+		// also the pods a rollout has replaced: they served the baseline
+		p := v.Meta.Pod(strings.TrimPrefix(id, "pod:"))
+		if p == nil {
+			continue
 		}
-	}
-	out := make([]string, 0, len(pods))
-	for id := range pods {
-		out = append(out, id)
+		if s.Workload != "" && p.Namespace+"/"+p.Workload == s.Workload || svc != nil && svc.Selects(p) {
+			out = append(out, id)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -446,7 +445,7 @@ func Pools(v *View, base *View) []Pool {
 		p.Idle += e.Stats.IdleConns
 		p.ConnPerSec += v.PerSec(e.Stats.Connects)
 	}
-	if base != nil {
+	if base != nil && !base.Truncated { // the rate of some is not that of all
 		for _, e := range base.Edges {
 			if e.Client.Kind != KindPod || e.Side == "server" {
 				continue

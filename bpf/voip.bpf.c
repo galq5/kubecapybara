@@ -33,6 +33,10 @@ volatile const __u16 sip_ports[4] = {5060, 5080, 0, 0};
 volatile const __u16 rtp_lo = 16384;
 volatile const __u16 rtp_hi = 32768;
 
+/* Number of the collection interval, set by user space: jitter_max_ns is the
+ * maximum within one. */
+volatile __u32 rtp_interval = 1;
+
 struct sip_event {
 	__u64 ts;
 	__u64 cgroup;
@@ -65,6 +69,7 @@ struct rtp_val {
 	__u32 cycles;       /* sequence wrap-arounds << 16 */
 	__u32 base_seq;
 	__u32 last_rtp_ts;
+	__u32 jitter_interval; /* the one of jitter_max_ns, 0: no jitter measured */
 	__u16 max_seq;
 	__u16 lport;
 	__u16 rport;
@@ -85,7 +90,7 @@ struct {
 	__type(value, struct rtp_val);
 } rtp_streams SEC(".maps");
 
-/* RTP clock rate per payload type (Hz); 0 = 8000. Filled from SDP. */
+/* RTP clock rate per payload type (Hz); 0 = unknown. Filled from SDP. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 128);
@@ -217,15 +222,22 @@ static __always_inline void rtp_account(struct __sk_buff *skb, __u32 off, __u32 
 	{
 		__u32 key_pt = pt;
 		__u32 *clk = bpf_map_lookup_elem(&pt_clock, &key_pt);
-		__u64 rate = (clk && *clk) ? *clk : 8000;
+		__u64 rate = clk ? *clk : 0;
 		__s32 dts = (__s32)(ts - v->last_rtp_ts);
 		__u64 arr = now - v->last_arrival;
+		__u32 interval = rtp_interval;
 		__u64 sent, d;
 
+		/* All packets of a key press (RFC 4733) or a video frame have
+		 * the timestamp of its start. */
+		if (dts == 0)
+			return;
 		v->last_arrival = now;
 		v->last_rtp_ts = ts;
+		if (!rate)
+			return; /* of a codec that was not seen in any SDP */
 		if (dts < 0 || (__u32)dts > rate * 2)
-			return; /* timestamp jump (silence suppression, DTMF, restart) */
+			return; /* timestamp jump (silence suppression, restart) */
 		sent = (__u64)(__u32)dts * 1000000000ULL / rate;
 		d = arr > sent ? arr - sent : sent - arr;
 		if (d > 1000000000ULL)
@@ -234,8 +246,9 @@ static __always_inline void rtp_account(struct __sk_buff *skb, __u32 off, __u32 
 			v->jitter_ns += (d - v->jitter_ns) >> 4;
 		else
 			v->jitter_ns -= (v->jitter_ns - d) >> 4;
-		if (v->jitter_ns > v->jitter_max_ns)
+		if (v->jitter_interval != interval || v->jitter_ns > v->jitter_max_ns)
 			v->jitter_max_ns = v->jitter_ns;
+		v->jitter_interval = interval;
 	}
 }
 

@@ -28,6 +28,7 @@ spec:
         prometheus.io/port: {{ .Values.agent.port | quote }}
         prometheus.io/path: /metrics
         {{- end }}
+        {{- include "capybara.tokenChecksum" . | nindent 8 }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -99,13 +100,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            {{- if .Values.auth.enabled }}
-            - name: CAPYBARA_TOKEN
+            - name: CAPYBARA_MEMORY_LIMIT # in bytes; the memory of the node without a limit
               valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.auth.secretName }}
-                  key: token
-            {{- end }}
+                resourceFieldRef:
+                  resource: limits.memory
+            {{- include "capybara.tokenEnv" . | nindent 12 }}
             {{- with .Values.agent.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

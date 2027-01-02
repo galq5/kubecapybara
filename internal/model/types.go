@@ -2,6 +2,7 @@ package model
 
 import (
 	"sort"
+	"strconv"
 	"time"
 )
 
@@ -38,6 +39,12 @@ type Snapshot struct {
 	Startups   []Startup               `json:"startups,omitempty"`
 	// Series holds per-entity resource samples (memory, CPU) in the range.
 	Series map[string][]ResourceSample `json:"series,omitempty"`
+	// MemTrend holds samples from before the range of entities whose memory
+	// grows towards a limit.
+	MemTrend map[string][]ResourceSample `json:"memTrend,omitempty"`
+	// Truncated is set when only the busiest connections of the cluster are
+	// in Pairs: that one is not there does not mean there was none.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // Pair is TCP traffic between a client and a server endpoint as observed
@@ -602,6 +609,7 @@ type DNSStats struct {
 	Queries    uint64              `json:"queries,omitempty"`
 	Responses  uint64              `json:"responses,omitempty"`
 	Timeouts   uint64              `json:"timeouts,omitempty"`
+	Resent     uint64              `json:"resent,omitempty"` // queries repeated for want of a reply
 	RCodes     map[string]uint64   `json:"rcodes,omitempty"`
 	Lat        Hist                `json:"lat"`
 	NdotsWaste uint64              `json:"ndotsWaste,omitempty"`
@@ -626,6 +634,7 @@ func (d *DNSStats) Merge(o *DNSStats) {
 	d.Queries += o.Queries
 	d.Responses += o.Responses
 	d.Timeouts += o.Timeouts
+	d.Resent += o.Resent
 	d.NdotsWaste += o.NdotsWaste
 	d.Lat.Add(o.Lat)
 	for k, v := range o.RCodes {
@@ -710,6 +719,15 @@ type Drop struct {
 	Proto  string `json:"proto"`
 	Reason string `json:"reason"`
 	Count  uint64 `json:"count"`
+}
+
+// PortLabel is a destination port, or "*" for packets to several ports that
+// were added up and for protocols without ports.
+func PortLabel(p uint16) string {
+	if p == 0 {
+		return "*"
+	}
+	return strconv.Itoa(int(p))
 }
 
 // DropKey identifies a Drop.

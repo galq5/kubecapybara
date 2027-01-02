@@ -23,7 +23,12 @@ rules:
     resources: ["endpointslices"]
     verbs: ["get", "list"]
 ---
-# Reaching the agents through the API server pod proxy.
+{{- if .Values.hub.enabled }}
+# Reaching the hub, and nothing else, through the API server.
+{{- else }}
+# Reaching the agents through the API server pod proxy. A Role cannot limit it
+# to their port: see rbac.viewers in values.yaml.
+{{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -35,21 +40,23 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
-  - apiGroups: [""]
-    resources: ["pods/proxy"]
-    verbs: ["get"]
   {{- if .Values.hub.enabled }}
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["list"]
   - apiGroups: [""]
     resources: ["services/proxy"]
+    resourceNames: [{{ printf "http:%s-hub:%v" $fullname .Values.hub.port | quote }}]
+    verbs: ["get"]
+  {{- else }}
+  - apiGroups: [""]
+    resources: ["pods/proxy"]
     verbs: ["get"]
   {{- end }}
   {{- if .Values.auth.enabled }}
   - apiGroups: [""]
     resources: ["secrets"]
-    resourceNames: [{{ .Values.auth.secretName | quote }}]
+    resourceNames: [{{ include "capybara.tokenSecret" . | quote }}]
     verbs: ["get"]
   {{- end }}
 {{- if $hasSubjects }}

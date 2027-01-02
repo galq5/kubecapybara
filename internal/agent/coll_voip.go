@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +51,7 @@ type voipCollector struct {
 	rtpActive map[string]bool
 	// consecutive intervals each outbound stream had no inbound media
 	oneWayRuns map[string]int
+	interval   uint32 // of the jitter maximum, see rtp_interval
 }
 
 func (c *voipCollector) Name() string { return "voip" }
@@ -61,6 +63,7 @@ func (c *voipCollector) Start(a *Agent) error {
 	c.codecs = map[uint8]sipparse.Codec{}
 	c.rtpActive = map[string]bool{}
 	c.oneWayRuns = map[string]int{}
+	c.interval = 1
 	for pt, cd := range sipparse.Static {
 		c.codecs[uint8(pt)] = cd
 	}
@@ -189,6 +192,7 @@ func (c *voipCollector) Collect(w *Window) {
 	var val bpf.VoipRtpVal
 	var stale []bpf.VoipRtpKey
 	samples := map[string][]rtpSample{}
+	interval := c.interval
 	seen := map[bpf.VoipRtpKey]bool{}
 	it := c.objs.RtpStreams.Iterate()
 	for it.Next(&key, &val) {
@@ -198,6 +202,9 @@ func (c *voipCollector) Collect(w *Window) {
 			continue
 		}
 		cnt := rtpCountersOf(&val)
+		if !isMedia(cnt.Packets, val.Lport, val.Rport) {
+			continue
+		}
 		d := rtpDelta(c.prev[key], cnt, c.prev[key].Packets > 0)
 		c.prev[key] = cnt
 		if d.Packets == 0 {
@@ -206,8 +213,12 @@ func (c *voipCollector) Collect(w *Window) {
 		entity := c.a.resolver.Entity(key.Cgroup)
 		samples[entity] = append(samples[entity], rtpSample{
 			egress: key.Egress == 1, ssrc: key.Ssrc, peer: ip16(val.Raddr), peerPort: val.Rport, localPort: val.Lport,
-			codec: codecs[val.Pt].Name, d: d, jitterUs: val.JitterNs / 1000, jitterMaxUs: val.JitterMaxNs / 1000,
+			codec: codecs[val.Pt].Name, d: d, measured: val.JitterInterval != 0,
+			jitterUs: val.JitterNs / 1000, jitterMaxUs: jitterMax(&val, interval) / 1000,
 		})
+	}
+	if c.objs.RtpInterval.Set(interval+1) == nil {
+		c.interval++
 	}
 	for _, k := range stale {
 		_ = c.objs.RtpStreams.Delete(k)
@@ -251,6 +262,23 @@ func (c *voipCollector) Close() error {
 }
 
 // ---------------------------------------------------------------- RTP maths
+
+// isMedia tells a media stream from other UDP packets that look like RTP by
+// chance: the range of RTP ports touches the one of outgoing connections, and
+// a DNS query starts with two random bytes. A stream counts from its third
+// packet, with the ones before.
+func isMedia(packets uint64, ports ...uint16) bool {
+	return packets >= 3 && !slices.Contains(ports, 53)
+}
+
+// jitterMax returns the highest jitter (ns) of a stream within an interval. The
+// maximum of a stream without a packet in it is that of an earlier one.
+func jitterMax(v *bpf.VoipRtpVal, interval uint32) uint64 {
+	if v.JitterInterval != interval {
+		return v.JitterNs
+	}
+	return max(v.JitterMaxNs, v.JitterNs)
+}
 
 type rtpCounters struct {
 	Packets, Expected, OOO, Resets uint64
@@ -304,6 +332,7 @@ type rtpSample struct {
 	peerPort, localPort uint16
 	codec               string
 	d                   rtpDeltaT
+	measured            bool // the clock rate is known: there is a jitter
 	jitterUs            uint64
 	jitterMaxUs         uint64
 	oneWay              bool
@@ -355,7 +384,9 @@ func rtpStats(ss []rtpSample) *model.RTPStats {
 			r.Expected += s.d.Expected
 			r.Lost += s.d.Lost
 			r.OutOfOrder += s.d.OOO
-			r.Jitter.Observe(s.jitterUs)
+			if s.measured {
+				r.Jitter.Observe(s.jitterUs)
+			}
 			r.JitterMaxUs = max(r.JitterMaxUs, s.jitterMaxUs)
 			st.Expected, st.Lost, st.JitterUs, st.JitterMaxUs = s.d.Expected, s.d.Lost, s.jitterUs, s.jitterMaxUs
 		}

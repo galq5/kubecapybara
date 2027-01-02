@@ -2,12 +2,17 @@ package client
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 func TestSecretTokenRecoversAfterFailureAndRotation(t *testing.T) {
@@ -57,5 +62,43 @@ func TestSecretTokenRecoversAfterFailureAndRotation(t *testing.T) {
 	cache.invalidate("initial")
 	if cache.value != "rotated" {
 		t.Fatal("late rejection invalidated the refreshed token")
+	}
+}
+
+// Who may not read the Secret gets a 401 from each agent: that is no reason
+// to ask for the Secret again each time.
+func TestRejectedWithoutToken(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	var cache secretToken
+	for i := 0; i < 10; i++ {
+		cache.invalidate(cache.get(context.Background(), cs, "agent", "auth"))
+	}
+	if n := len(cs.Actions()); n != 1 {
+		t.Errorf("%d lookups", n)
+	}
+}
+
+func TestDecodeErrorsAreReported(t *testing.T) {
+	if v, err := decodeList[int]([]byte("[1,2]")); err != nil || len(v) != 2 {
+		t.Errorf("%v, %v", v, err)
+	}
+	if v, err := decodeList[int]([]byte("<html>")); err == nil || v != nil {
+		t.Errorf("%v, %v", v, err)
+	}
+}
+
+// The agent says why it cannot answer: the status alone does not help.
+func TestAgentErrorTextIsShown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no PMU on this node", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := NewKubeSource(cs, "capybara", "", 9876, "", "")
+	if _, err := k.get(context.Background(), "agent", "/v1/counters", nil); err == nil || !strings.HasSuffix(err.Error(), ": no PMU on this node") {
+		t.Errorf("%v", err)
 	}
 }

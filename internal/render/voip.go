@@ -9,12 +9,7 @@ import (
 
 // VoIP renders SIP call statistics and RTP media quality per pod.
 func VoIP(w io.Writer, st Style, v *analysis.View, f Filter) {
-	var rows []analysis.VoIPRow
-	for _, r := range analysis.VoIP(v) {
-		if f.ns(r.Endpoint) && f.match(r.Endpoint.Display(), r.UserAgent) {
-			rows = append(rows, r)
-		}
-	}
+	rows := FilterVoIP(v, f)
 	if len(rows) == 0 {
 		Note(w, st, "no SIP or RTP traffic observed (agent --voip; SIP on --sip-ports, RTP on --rtp-ports; TLS/SRTP signalling is not visible)")
 		return

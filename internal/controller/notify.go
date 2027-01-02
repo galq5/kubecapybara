@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -49,6 +50,13 @@ type Webhook struct {
 	URL    string
 	Slack  bool
 	Client *http.Client
+}
+
+func (w *Webhook) name() string {
+	if w.Slack {
+		return "slack"
+	}
+	return "webhook"
 }
 
 // slackEscaper escapes the characters Slack gives a meaning to. Findings
@@ -99,7 +107,7 @@ func (w *Webhook) Notify(ctx context.Context, n Notification) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return w.hide(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	hc := w.Client
@@ -108,11 +116,20 @@ func (w *Webhook) Notify(ctx context.Context, n Notification) error {
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return err
+		return w.hide(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("webhook answered %s", resp.Status)
 	}
 	return nil
+}
+
+// hide removes the URL from an error: whoever knows that of a webhook can
+// post to it, and errors are logged.
+func (w *Webhook) hide(err error) error {
+	if e := (*url.Error)(nil); errors.As(err, &e) {
+		err = e.Err
+	}
+	return fmt.Errorf("%s: %w", w.name(), err)
 }

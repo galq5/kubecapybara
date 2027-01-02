@@ -131,6 +131,31 @@ func TestPruneMeta(t *testing.T) {
 	}
 }
 
+// A deleted pod belongs to its namespace as it did before: its data is shown
+// there and nowhere else, and so is its name.
+func TestScopeOfDeletedPods(t *testing.T) {
+	m, now := testMeta(), testMeta()
+	delete(now.Pods, "a1")
+	delete(now.Pods, "o1")
+	now.Index()
+	now.KeepGone(m, time.Hour)
+	m.Pods["sys"] = &k8smeta.Pod{UID: "sys", Namespace: "system", Name: "noisy"}
+	now.Pods["sys"] = m.Pods["sys"]
+	snaps := []*model.Snapshot{{Node: "n1", Entities: map[string]*model.EntityStats{"pod:a1": {Sched: &model.SchedStats{Culprits: map[string]uint64{"pod:sys": 5}}}, "pod:o1": {}}}}
+	got := Apply(snaps, now, Scope{Namespace: "shop"})
+	if e := got[0].Entities; e["pod:a1"] == nil || e["pod:o1"] != nil {
+		t.Errorf("entities of shop: %v", e)
+	}
+	for name, pm := range map[string]*k8smeta.Meta{"with data": PruneMeta(now, got, "shop"), "metadata only": PruneMeta(now, nil, "shop")} {
+		if len(pm.Gone) != 1 || pm.Pod("a1") == nil || pm.Pods["a1"] != nil {
+			t.Errorf("%s: deleted pods %v", name, pm.Gone)
+		}
+		if known := pm.Pod("sys") != nil; known != (name == "with data") {
+			t.Errorf("%s: the pod that took the CPU is known: %v", name, known)
+		}
+	}
+}
+
 // Without metadata nobody can tell which namespace a pod is in: showing it
 // anyway would present other namespaces' data as this one's.
 func TestApplyNamespaceWithoutMetaShowsNothing(t *testing.T) {
@@ -168,5 +193,118 @@ func TestRoundRangeCoversAtLeastOneBucket(t *testing.T) {
 		if !rt.After(rf) || rt.Sub(rf) < time.Minute {
 			t.Fatalf("range [%v, %v] became [%v, %v)", from, to, rf, rt)
 		}
+	}
+}
+
+// Once an address has another pod, it does not say anymore whose traffic that
+// of the deleted pod was: its socket does.
+func TestScopeOfAReusedAddress(t *testing.T) {
+	now := time.Now()
+	m := &k8smeta.Meta{
+		Pods: map[string]*k8smeta.Pod{"new": {UID: "new", Namespace: "other", Name: "new", IP: "10.0.0.1", Created: now.Add(-10 * time.Minute)}},
+		Gone: map[string]*k8smeta.GonePod{"old": {Pod: &k8smeta.Pod{UID: "old", Namespace: "shop", Name: "old", IP: "10.0.0.1", Created: now.Add(-time.Hour)}, At: now.Add(-20 * time.Minute)}},
+	}
+	m.Index()
+	pair := &model.Pair{Client: "10.0.0.1", Server: "1.1.1.1", Port: 443, Side: "client", Owner: "pod:old"}
+	from := now.Add(-30 * time.Minute)
+	for ns, want := range map[string]int{"shop": 1, "other": 0} {
+		got := Apply([]*model.Snapshot{{Node: "n1", From: from, To: now, Pairs: []*model.Pair{pair}}}, m, Scope{Namespace: ns})
+		if n := len(got[0].Pairs); n != want {
+			t.Errorf("%s: %d connections, want %d", ns, n, want)
+		}
+	}
+	// the other end only knows the address, its owner is known from above
+	far := &model.Pair{Client: "10.0.0.1", Server: "10.0.0.9", Port: 5432, Side: "server", Owner: "pod:pg"}
+	for ns, want := range map[string]int{"shop": 2, "other": 0} {
+		got := Apply([]*model.Snapshot{{Node: "n1", From: from, To: now, Pairs: []*model.Pair{pair, far}}}, m, Scope{Namespace: ns})
+		if n := len(got[0].Pairs); n != want {
+			t.Errorf("%s: %d connections with the other end, want %d", ns, n, want)
+		}
+	}
+	// what one side alone has seen, before the address was given away
+	pair = &model.Pair{Client: "10.0.0.1", Server: "1.1.1.1", Port: 443, Side: "server", Owner: "host:x"}
+	snaps := Apply([]*model.Snapshot{{Node: "n1", From: from, To: now.Add(-25 * time.Minute), Pairs: []*model.Pair{pair}}}, m, Scope{Namespace: "shop"})
+	if len(snaps[0].Pairs) != 1 {
+		t.Fatal("connection of the deleted pod is missing")
+	}
+	if pm := PruneMeta(m, snaps, ""); pm.Gone["old"] == nil || pm.Pods["new"] != nil {
+		t.Errorf("names sent along: pods %v, deleted %v", pm.Pods, pm.Gone)
+	}
+}
+
+// A proxy of the node (Istio ambient) opens its sockets with the address of
+// the pod it works for: they are connections of that pod.
+func TestScopeOfAProxySocket(t *testing.T) {
+	m := testMeta()
+	m.Pods["zt"] = &k8smeta.Pod{UID: "zt", Namespace: "istio-system", Name: "ztunnel-x", IP: "10.0.9.9"}
+	m.Index()
+	snaps := []*model.Snapshot{{Node: "n1", Pairs: []*model.Pair{pair("10.0.0.1", "10.0.1.1", "client", "pod:zt", 1, 0)}}}
+	for ns, want := range map[string]int{"shop": 1, "data": 1, "istio-system": 1, "other": 0} {
+		if n, _ := count(Apply(snaps, m, Scope{Namespace: ns})); n != want {
+			t.Errorf("%s: %d connections, want %d", ns, n, want)
+		}
+	}
+}
+
+// The revision of a version that is gone is that of its ReplicaSet.
+func TestPruneMetaKeepsReplicaSetsOfDeletedPods(t *testing.T) {
+	m := testMeta()
+	m.Gone = map[string]*k8smeta.GonePod{"g": {Pod: &k8smeta.Pod{UID: "g", Namespace: "shop", Name: "old", OwnerKind: "ReplicaSet", OwnerName: "cart-1"}, At: time.Now()}}
+	m.ReplicaSets["shop/cart-1"] = &k8smeta.ReplicaSet{Namespace: "shop", Name: "cart-1", Deployment: "cart", Revision: "4"}
+	m.Index()
+	pm := PruneMeta(m, []*model.Snapshot{{Entities: map[string]*model.EntityStats{"pod:g": {}}}}, "")
+	if rs := pm.ReplicaSets["shop/cart-1"]; rs == nil || rs.Revision != "4" {
+		t.Errorf("ReplicaSets: %v", pm.ReplicaSets)
+	}
+}
+
+// Crashes are kept of every pod, and so are the names of these pods.
+func TestPruneMetaNamesCrashedPods(t *testing.T) {
+	m := testMeta()
+	snaps := testSnaps()
+	snaps[0].Crashes = []model.CrashReport{{Entity: "pod:a2"}}
+	snaps[0].Startups = []model.Startup{{Entity: "pod:d2"}}
+	snaps = Apply(snaps, m, Scope{Top: 1})
+	pm := PruneMeta(m, snaps, "")
+	if len(snaps[0].Crashes) != 1 || pm.Pods["a2"] == nil || pm.Pods["d2"] == nil {
+		t.Errorf("crash %v, pods %v", snaps[0].Crashes, pm.Pods)
+	}
+}
+
+// The baseline is shown with the metadata of the live data: it may know the
+// pods of the other end before they were replaced.
+func TestPruneMetaKeepsReplacedPods(t *testing.T) {
+	m := testMeta()
+	for _, uid := range []string{"d1", "d2"} {
+		m.Pods[uid].Workload = "Deployment/pg"
+	}
+	m.Pods["d3"] = &k8smeta.Pod{UID: "d3", Namespace: "data", Name: "pg-3", IP: "10.0.1.3", Workload: "Deployment/pg"}
+	m.Gone = map[string]*k8smeta.GonePod{
+		"d0": {Pod: &k8smeta.Pod{UID: "d0", Namespace: "data", Name: "pg-old", IP: "10.0.1.9", Workload: "Deployment/pg"}, At: time.Now()},
+		"o0": {Pod: &k8smeta.Pod{UID: "o0", Namespace: "other", Name: "y", IP: "10.0.2.9", Workload: "Deployment/y"}, At: time.Now()},
+	}
+	m.Services = nil
+	m.Index()
+	pm := PruneMeta(m, Apply(testSnaps(), m, Scope{Namespace: "shop"}), "shop")
+	if pm.Gone["d0"] == nil || pm.Pods["d3"] == nil {
+		t.Error("other pods of the peer are missing")
+	}
+	if pm.Gone["o0"] != nil {
+		t.Error("unrelated pod kept")
+	}
+}
+
+// A pod that fills its memory is as busy as one that uses the CPU.
+func TestTopKnowsMemory(t *testing.T) {
+	s := &model.Snapshot{Entities: map[string]*model.EntityStats{
+		"pod:a1": {Res: &model.Resources{MemCurrent: 30 << 30}},
+		"pod:a2": {Sched: &model.SchedStats{OnCPUNs: 1e9}},
+	}}
+	out := Apply([]*model.Snapshot{s}, testMeta(), Scope{Top: 1})[0]
+	if out.Entities["pod:a1"] == nil || out.Truncated {
+		t.Errorf("kept %v, truncated %v", out.Entities, out.Truncated)
+	}
+	if out := Apply(testSnaps(), testMeta(), Scope{Top: 1})[0]; !out.Truncated {
+		t.Error("cut connections are not marked")
 	}
 }

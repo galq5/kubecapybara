@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"regexp"
@@ -26,6 +27,9 @@ type httpCollector struct {
 	cur      *Window
 	lastWarn map[string]time.Time
 }
+
+// warnEvery is how often the 5xx responses of an entity are an event.
+const warnEvery = 10 * time.Second
 
 func (c *httpCollector) Name() string { return "http" }
 
@@ -82,10 +86,8 @@ func (c *httpCollector) read() {
 
 // ParseRequestLine extracts method and path from "GET /x?y HTTP/1.1\r\n...".
 func ParseRequestLine(b []byte) (method, path string, ok bool) {
-	line := string(b)
-	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
-		line = line[:i]
-	}
+	line, _, whole := strings.Cut(string(bytes.TrimRight(b, "\x00")), "\n")
+	line = strings.TrimSuffix(line, "\r")
 	parts := strings.SplitN(line, " ", 3)
 	if len(parts) < 2 {
 		return "", "", false
@@ -93,6 +95,10 @@ func ParseRequestLine(b []byte) (method, path string, ok bool) {
 	method, path = parts[0], parts[1]
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path = path[:i]
+	} else if len(parts) == 2 && !whole {
+		// The capture ends within the path. What is left of an ID there does
+		// not look like one: every one would be a route of its own.
+		path = path[:strings.LastIndexByte(path, '/')+1] + "…"
 	}
 	if path == "" {
 		path = "/"
@@ -243,7 +249,7 @@ func (c *httpCollector) handle(ev *bpf.HttpHttpEvent) {
 
 	if code >= 500 {
 		now := time.Now()
-		if now.Sub(c.lastWarn[entity]) > 10*time.Second {
+		if now.Sub(c.lastWarn[entity]) > warnEvery {
 			c.lastWarn[entity] = now
 			c.a.rec.Add(model.Event{
 				Time: c.a.clock.wall(ev.Ts), Entity: entity, Type: model.EvHTTPError, Severity: model.SevWarn, PID: ev.Pid,
@@ -258,6 +264,11 @@ func (c *httpCollector) Collect(w *Window) {
 	c.mu.Lock()
 	cur := c.cur
 	c.cur = NewWindow(time.Time{}, time.Time{})
+	for e, at := range c.lastWarn {
+		if time.Since(at) > warnEvery {
+			delete(c.lastWarn, e)
+		}
+	}
 	c.mu.Unlock()
 	for id, e := range cur.Entities {
 		w.Entity(id).Merge(e)

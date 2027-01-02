@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/galq5/kubecapybara/internal/k8smeta"
 	"github.com/galq5/kubecapybara/internal/model"
@@ -25,30 +26,53 @@ type Scope struct {
 func (s Scope) Active() bool { return s.Namespace != "" || s.Top > 0 }
 
 type resolver struct {
-	meta *k8smeta.Meta
-	ns   string
+	meta     *k8smeta.Meta
+	ns       string
+	from, to time.Time         // of the data
+	owners   map[string]string // see model.IPOwners
+}
+
+// span returns the time snapshots are about.
+func span(snaps []*model.Snapshot) (from, to time.Time) {
+	for _, s := range snaps {
+		if from.IsZero() || s.From.Before(from) {
+			from = s.From
+		}
+		if s.To.After(to) {
+			to = s.To
+		}
+	}
+	return from, to
 }
 
 func (r resolver) entityNS(id string) string {
 	if uid, ok := strings.CutPrefix(id, "pod:"); ok && r.meta != nil {
-		if p := r.meta.Pods[uid]; p != nil {
+		if p := r.meta.Pod(uid); p != nil {
 			return p.Namespace
 		}
 	}
 	return ""
 }
 
-func (r resolver) ipNS(ip string) string {
+// hasIP reports whether an address belongs to the namespace. One that several
+// pods had is that of the pod whose sockets used it, or of all of them.
+func (r resolver) hasIP(ip string) bool {
 	if r.meta == nil {
-		return ""
+		return false
 	}
-	if p := r.meta.PodByIP(ip); p != nil {
-		return p.Namespace
+	pods := r.meta.PodsByIP(ip, r.from, r.to)
+	for _, p := range pods {
+		if p.UID == r.owners[ip] {
+			return p.Namespace == r.ns
+		}
 	}
-	if s := r.meta.ServiceByIP(ip); s != nil {
-		return s.Namespace
+	for _, p := range pods {
+		if p.Namespace == r.ns {
+			return true
+		}
 	}
-	return ""
+	s := r.meta.ServiceByIP(ip)
+	return len(pods) == 0 && s != nil && s.Namespace == r.ns
 }
 
 func (r resolver) keepEntity(id string) bool {
@@ -56,7 +80,30 @@ func (r resolver) keepEntity(id string) bool {
 }
 
 func (r resolver) keepPair(p *model.Pair) bool {
-	return r.ns == "" || r.entityNS(p.Owner) == r.ns || r.ipNS(p.Client) == r.ns || r.ipNS(p.Server) == r.ns
+	if r.ns == "" {
+		return true
+	}
+	near, far := p.Server, p.Client
+	if p.Side == "client" {
+		near, far = far, near
+	}
+	if r.entityNS(p.Owner) == r.ns || r.hasIP(far) {
+		return true
+	}
+	// Whose socket it is says more than who has its address now, but a proxy
+	// of the node (ztunnel) opens sockets with the address of a pod.
+	return !r.ownsIP(p.Owner, near) && r.hasIP(near)
+}
+
+// ownsIP reports whether an entity is a pod that had an address. That of a
+// pod only known from its events is not known.
+func (r resolver) ownsIP(id, ip string) bool {
+	uid, ok := strings.CutPrefix(id, "pod:")
+	if !ok || r.meta == nil {
+		return false
+	}
+	p := r.meta.Pod(uid)
+	return p != nil && !p.HostNetwork && (p.IP == "" || p.IP == ip || slices.Contains(p.IPs, ip))
 }
 
 type flowKey struct {
@@ -75,7 +122,7 @@ func (r resolver) flowKey(p *model.Pair, node string) flowKey {
 		if uid, ok := strings.CutPrefix(p.Owner, "pod:"); ok {
 			var pod *k8smeta.Pod
 			if r.meta != nil {
-				pod = r.meta.Pods[uid]
+				pod = r.meta.Pod(uid)
 			}
 			if pod == nil || !pod.HostNetwork {
 				k.scope += "|" + p.Owner
@@ -92,7 +139,7 @@ func pairErrors(p *model.Pair) uint64 {
 func entityLoad(e *model.EntityStats) uint64 {
 	var v uint64
 	if e.Sched != nil {
-		v += e.Sched.OnCPUNs
+		v += e.Sched.OnCPUNs / 1000
 	}
 	if e.Res != nil {
 		v += e.Res.MemCurrent / 1024 // KiB: comparable magnitude to µs of CPU
@@ -158,7 +205,8 @@ func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snaps
 	if !sc.Active() {
 		return snaps
 	}
-	r := resolver{meta: meta, ns: sc.Namespace}
+	r := resolver{meta: meta, ns: sc.Namespace, owners: model.IPOwners(snaps)}
+	r.from, r.to = span(snaps)
 
 	// 1. namespace filter decides candidates; 2. top-N ranks them globally.
 	flows := map[flowKey][2]uint64{}
@@ -186,8 +234,9 @@ func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snaps
 	}
 	keepFlow := func(k flowKey) bool { _, ok := flows[k]; return ok }
 	keepEnt := func(id string) bool { _, ok := ents[id]; return ok }
+	truncated := sc.Top > 0 && len(flows) > sc.Top
 	if sc.Top > 0 {
-		if len(flows) > sc.Top {
+		if truncated {
 			top := topKeys(flows, sc.Top)
 			keepFlow = func(k flowKey) bool { return top[k] }
 		}
@@ -201,7 +250,7 @@ func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snaps
 	for _, s := range snaps {
 		c := &model.Snapshot{
 			Node: s.Node, Version: s.Version, From: s.From, To: s.To,
-			Collectors: s.Collectors, NodeStats: s.NodeStats,
+			Collectors: s.Collectors, NodeStats: s.NodeStats, Truncated: truncated || s.Truncated,
 			Entities: map[string]*model.EntityStats{},
 		}
 		ips := map[string]bool{}
@@ -219,7 +268,7 @@ func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snaps
 		// Things tied to an entity follow the namespace filter only: they are
 		// rare and matter even for otherwise quiet pods (crashes, OOMs).
 		for _, d := range s.Drops {
-			if r.ns == "" || r.ipNS(d.Src) == r.ns || r.ipNS(d.Dst) == r.ns {
+			if r.ns == "" || r.hasIP(d.Src) || r.hasIP(d.Dst) {
 				c.Drops = append(c.Drops, d)
 				ips[d.Src], ips[d.Dst] = true, true
 			}
@@ -244,14 +293,19 @@ func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snaps
 				c.Startups = append(c.Startups, x)
 			}
 		}
-		if s.Series != nil {
-			c.Series = map[string][]model.ResourceSample{}
-			for id, ser := range s.Series {
+		samples := func(all map[string][]model.ResourceSample) map[string][]model.ResourceSample {
+			if all == nil {
+				return nil
+			}
+			kept := map[string][]model.ResourceSample{}
+			for id, ser := range all {
 				if keepEnt(id) {
-					c.Series[id] = ser
+					kept[id] = ser
 				}
 			}
+			return kept
 		}
+		c.Series, c.MemTrend = samples(s.Series), samples(s.MemTrend)
 		if s.DNSNames != nil {
 			c.DNSNames = map[string]string{}
 			for ip, n := range s.DNSNames {
@@ -268,7 +322,9 @@ func Apply(snaps []*model.Snapshot, meta *k8smeta.Meta, sc Scope) []*model.Snaps
 // PruneMeta returns the part of meta a scoped response needs: every pod,
 // Service, ReplicaSet and Deployment of the namespace, plus the pods and
 // Services the returned data refers to (connection peers in other
-// namespaces), with their workloads. Nodes are always complete.
+// namespaces), with their workloads. Of the workloads at either end of a
+// connection it keeps all pods, also deleted ones: the baseline, which is
+// shown with the same metadata, may know others. Nodes are always complete.
 func PruneMeta(meta *k8smeta.Meta, snaps []*model.Snapshot, ns string) *k8smeta.Meta {
 	if meta == nil {
 		return nil
@@ -282,33 +338,93 @@ func PruneMeta(meta *k8smeta.Meta, snaps []*model.Snapshot, ns string) *k8smeta.
 			out.Pods[p.UID] = p
 		}
 	}
+	addGone := func(uid string, g *k8smeta.GonePod) {
+		if out.Gone == nil {
+			out.Gone = map[string]*k8smeta.GonePod{}
+		}
+		out.Gone[uid] = g
+	}
+	addUID := func(uid string) {
+		if g := meta.Gone[uid]; g != nil {
+			addGone(uid, g)
+			return
+		}
+		addPod(meta.Pods[uid])
+	}
+	addEntity := func(id string) {
+		if uid, ok := strings.CutPrefix(id, "pod:"); ok {
+			addUID(uid)
+		}
+	}
+	type workload struct{ ns, name string }
+	ends := map[workload]bool{}
+	addEnd := func(p *k8smeta.Pod) {
+		if p == nil {
+			return
+		}
+		addUID(p.UID)
+		if p.Workload != "" {
+			ends[workload{p.Namespace, p.Workload}] = true
+		}
+	}
 	svcs := map[*k8smeta.Service]bool{}
+	from, to := span(snaps)
+	seen := map[string]bool{}
 	addIP := func(ip string) {
-		addPod(meta.PodByIP(ip))
+		if seen[ip] {
+			return
+		}
+		seen[ip] = true
+		for _, p := range meta.PodsByIP(ip, from, to) {
+			addEnd(p)
+		}
 		if s := meta.ServiceByIP(ip); s != nil {
 			svcs[s] = true
 		}
 	}
 	for _, s := range snaps {
-		for id := range s.Entities {
-			if uid, ok := strings.CutPrefix(id, "pod:"); ok {
-				addPod(meta.Pods[uid])
+		for id, e := range s.Entities {
+			addEntity(id)
+			if e.Sched != nil { // who took the CPU, from any namespace
+				for id := range e.Sched.Culprits {
+					addEntity(id)
+				}
 			}
 		}
 		for _, p := range s.Pairs {
 			addIP(p.Client)
 			addIP(p.Server)
 			if uid, ok := strings.CutPrefix(p.Owner, "pod:"); ok {
-				addPod(meta.Pods[uid])
+				addEnd(meta.Pod(uid))
 			}
 		}
 		for _, d := range s.Drops {
 			addIP(d.Src)
 			addIP(d.Dst)
 		}
+		// kept also of the pods that are not among the busiest
 		for _, e := range s.Events {
-			if uid, ok := strings.CutPrefix(e.Entity, "pod:"); ok {
-				addPod(meta.Pods[uid])
+			addEntity(e.Entity)
+		}
+		for _, l := range s.Listens {
+			addEntity(l.Entity)
+		}
+		for _, x := range s.Crashes {
+			addEntity(x.Entity)
+		}
+		for _, x := range s.Startups {
+			addEntity(x.Entity)
+		}
+	}
+	if len(ends) > 0 {
+		for _, p := range meta.Pods {
+			if ends[workload{p.Namespace, p.Workload}] {
+				addPod(p)
+			}
+		}
+		for uid, g := range meta.Gone {
+			if ends[workload{g.Pod.Namespace, g.Pod.Workload}] {
+				addGone(uid, g)
 			}
 		}
 	}
@@ -316,6 +432,11 @@ func PruneMeta(meta *k8smeta.Meta, snaps []*model.Snapshot, ns string) *k8smeta.
 		for _, p := range meta.Pods {
 			if p.Namespace == ns {
 				addPod(p)
+			}
+		}
+		for uid, g := range meta.Gone {
+			if g.Pod.Namespace == ns {
+				addGone(uid, g)
 			}
 		}
 	}
@@ -360,10 +481,16 @@ func PruneMeta(meta *k8smeta.Meta, snaps []*model.Snapshot, ns string) *k8smeta.
 		}
 	}
 	owners := map[string]bool{}
-	for _, p := range out.Pods {
+	addOwner := func(p *k8smeta.Pod) {
 		if p.OwnerKind == "ReplicaSet" {
 			owners[p.Namespace+"/"+p.OwnerName] = true
 		}
+	}
+	for _, p := range out.Pods {
+		addOwner(p)
+	}
+	for _, g := range out.Gone {
+		addOwner(g.Pod)
 	}
 	for k, rs := range meta.ReplicaSets {
 		if rs.Namespace == ns || owners[k] {

@@ -28,7 +28,8 @@ type ProcCapyProcEvent struct {
 	TargetPid    uint32
 	TargetNsPid  uint32
 	Tty          uint8
-	Pad          [7]uint8
+	Handled      uint8
+	Pad          [6]uint8
 	Comm         [16]int8
 	Pcomm        [16]int8
 	Tcomm        [16]int8

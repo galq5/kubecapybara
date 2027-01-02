@@ -278,3 +278,120 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+type flaky struct {
+	capture
+	err error
+}
+
+func (f *flaky) Notify(ctx context.Context, n Notification) error {
+	if f.err != nil {
+		return f.err
+	}
+	return f.capture.Notify(ctx, n)
+}
+
+// An alert that could not be delivered is repeated, to those who did not get
+// it, and also by a controller that was started meanwhile.
+func TestFailedNotificationIsRepeated(t *testing.T) {
+	c, dyn, _, now := newTest(t)
+	good, bad := &flaky{}, &flaky{err: errors.New("503")}
+	fresh := func() *Controller {
+		n := New(c.cfg, nil, dyn, Multi{good, bad}, c.log)
+		n.now = c.now
+		return n
+	}
+	ctx := context.Background()
+	f := analysis.Finding{Rule: "oom", Severity: analysis.SevCrit, Title: "api was killed", About: "shop/api", AboutNS: "shop"}
+	round := func(fs ...analysis.Finding) {
+		t.Helper()
+		if err := fresh().Reconcile(ctx, fs); err != nil {
+			t.Fatal(err)
+		}
+		*now = now.Add(time.Minute)
+	}
+	round(f)
+	round(f)
+	if len(good.events()) != 1 || len(bad.events()) != 0 {
+		t.Fatalf("delivered %v and %v", good.events(), bad.events())
+	}
+	bad.err = nil
+	round(f)
+	round(f)
+	if g, b := good.events(), bad.events(); len(g) != 1 || len(b) != 1 || b[0] != g[0] || bad.ns[0].Title != f.Title || bad.ns[0].Severity != "CRIT" {
+		t.Fatalf("delivered %v and %v", g, b)
+	}
+	bad.err = errors.New("503")
+	*now = now.Add(c.cfg.ResolveAfter)
+	round()
+	bad.err = nil
+	round()
+	round()
+	if g, b := good.events(), bad.events(); len(g) != 2 || len(b) != 2 || !strings.HasPrefix(b[1], "resolved:") {
+		t.Fatalf("delivered %v and %v", g, b)
+	}
+	if a := list(t, c)[0].GetAnnotations(); a[annNotify] != "" {
+		t.Errorf("still due: %v", a)
+	}
+}
+
+type counting struct{ n int }
+
+func (c *counting) Notify(context.Context, Notification) error {
+	c.n++
+	return errors.New("timeout")
+}
+
+// Each failed delivery can take seconds: a round does not try them all.
+func TestDeadNotifierDoesNotBlock(t *testing.T) {
+	c, dyn, _, _ := newTest(t)
+	dead := &counting{}
+	c = New(c.cfg, nil, dyn, dead, c.log)
+	var fs []analysis.Finding
+	for _, ns := range []string{"a", "b", "c", "d", "e", "f"} {
+		fs = append(fs, analysis.Finding{Rule: "oom", Severity: analysis.SevCrit, About: ns + "/api", AboutNS: ns})
+	}
+	if err := c.Reconcile(context.Background(), fs); err != nil || dead.n != giveUpAfter {
+		t.Fatalf("%d deliveries tried, %v", dead.n, err)
+	}
+}
+
+func TestWebhookErrorHidesTheURL(t *testing.T) {
+	for _, u := range []string{"http://127.0.0.1:1/services/T000/B000/s3cret", "http://127.0.0.1:1/s3cret\x7f", "ht tp://s3cret"} {
+		err := (&Webhook{URL: u, Slack: true}).Notify(context.Background(), Notification{})
+		if err == nil || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%q: %v", u, err)
+		}
+	}
+}
+
+// A node that sends nothing holds the findings that may be about it, and no
+// others.
+func TestMissingNodeHoldsItsFindings(t *testing.T) {
+	c, _, _, now := newTest(t)
+	pod := func(uid, workload, node string) *k8smeta.Pod {
+		return &k8smeta.Pod{UID: uid, Namespace: "shop", Workload: "Deployment/" + workload, Node: node}
+	}
+	c.lastMeta = &k8smeta.Meta{Pods: map[string]*k8smeta.Pod{"a1": pod("a1", "a", "n1"), "a2": pod("a2", "a", "n3"), "b1": pod("b1", "b", "n1")}}
+	f := func(rule string, subjects ...string) analysis.Finding {
+		return analysis.Finding{Rule: rule, Severity: analysis.SevCrit, Subjects: subjects}
+	}
+	ctx := context.Background()
+	if err := c.Reconcile(ctx, []analysis.Finding{f("with-pod-there", "pod:a1"), f("elsewhere", "pod:b1"), f("node-there", "node:n3"),
+		f("node-elsewhere", "node:n1"), f("unknown-pod", "pod:x"), f("nothing-named")}); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(c.cfg.ResolveAfter + time.Minute)
+	missing := gapOf([]error{&client.NodeError{Node: "n3", Err: errors.New("ImagePullBackOff")}})
+	if err := c.reconcile(ctx, nil, missing); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"with-pod-there": stateActive, "elsewhere": stateResolved, "node-there": stateActive,
+		"node-elsewhere": stateResolved, "unknown-pod": stateActive, "nothing-named": stateActive}
+	for _, obj := range list(t, c) {
+		rule, _, _ := unstructured.NestedString(obj.Object, "spec", "rule")
+		if state, _, _ := unstructured.NestedString(obj.Object, "status", "state"); state != want[rule] {
+			t.Errorf("%s is %s", rule, state)
+		}
+	}
+}

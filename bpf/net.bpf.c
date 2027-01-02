@@ -44,6 +44,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define SYN_RTO_NS (1000ULL * 1000 * 1000)
 
 #define ECANCELED 125
+#define ECONNREFUSED 111
 
 #define EV_LISTEN 1
 #define EV_CONNECT_START 2
@@ -112,6 +113,8 @@ struct net_event {
 	__u8 family;
 	__u8 addr[16];
 	char comm[16];
+	__u32 inode; /* of a listening socket, or 0 */
+	__u32 _pad;
 };
 
 struct {
@@ -321,6 +324,7 @@ static __always_inline void emit_listen(struct sock *sk, __u8 type, __u16 port)
 	ev->cgroup = type == EV_LISTEN ? bpf_get_current_cgroup_id() : sock_cgroup_id(sk);
 	ev->pid = bpf_get_current_pid_tgid() >> 32;
 	ev->port = port;
+	ev->inode = BPF_CORE_READ(sk, sk_socket, file, f_inode, i_ino);
 	sk_local_remote(sk, family, ev->addr, raddr);
 	bpf_get_current_comm(ev->comm, sizeof(ev->comm));
 	bpf_ringbuf_submit(ev, 0);
@@ -433,17 +437,25 @@ int BPF_PROG(on_state, struct sock *sk, int oldstate, int newstate)
 	}
 
 	if (newstate == TCP_CLOSE) {
+		__u8 had_key;
+
 		info = bpf_map_lookup_elem(&socks, &skp);
 		if (!info)
 			return 0;
+		had_key = info->has_key;
 		val = pair_for_info(sk, info);
 		if (val) {
 			if (oldstate == TCP_SYN_SENT) {
 				int err = BPF_CORE_READ(sk, sk_err);
 				__s32 res;
 
-				if (info->got_rst) {
-					res = -111; /* ECONNREFUSED */
+				/* A firewall that rejects (kube-proxy for a Service
+				 * without pods, some NetworkPolicies) answers with an
+				 * ICMP error. The first one comes while connect()
+				 * still has the socket, and is only noted. */
+				if (info->got_rst || err == ECONNREFUSED ||
+				    BPF_CORE_READ(sk, sk_err_soft) == ECONNREFUSED) {
+					res = -ECONNREFUSED;
 					__sync_fetch_and_add(&val->refused, 1);
 				} else if (err || info->syn_retrans || now - info->start_ns >= SYN_RTO_NS) {
 					/* the kernel gave up (or an ICMP error came
@@ -464,6 +476,10 @@ int BPF_PROG(on_state, struct sock *sk, int oldstate, int newstate)
 				flush_bytes(sk, info, val);
 				__sync_fetch_and_add(&val->closes, 1);
 				__sync_fetch_and_add(&val->lifetime_us, (now - info->est_ns) / 1000);
+			} else if (had_key) {
+				/* opened before this program was loaded: nobody
+				 * knows how long it lived */
+				flush_bytes(sk, info, val);
 			}
 		}
 		bpf_map_delete_elem(&socks, &skp);

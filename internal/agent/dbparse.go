@@ -101,29 +101,110 @@ func mongoRequest(b []byte) string {
 }
 
 var (
-	sqlString = regexp.MustCompile(`'(?:[^']|'')*'?`)
-	// strings with backslash escapes: E'...' in Postgres, any in MySQL,
-	// where double quotes delimit strings too (they quote identifiers in
-	// the other dialects)
-	sqlEscString   = regexp.MustCompile(`\b[eE]'(?:[^'\\]|\\.|'')*'?`)
-	mysqlString    = regexp.MustCompile(`(?s)'(?:[^'\\]|\\.|'')*'?|"(?:[^"\\]|\\.|"")*"?`)
-	sqlDollarQuote = regexp.MustCompile(`(?s)\$\$.*?(?:\$\$|$)`)
-	sqlNumber      = regexp.MustCompile(`\b(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b`)
-	sqlSpace       = regexp.MustCompile(`\s+`)
-	sqlIn          = regexp.MustCompile(`(?i)\bIN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)`)
+	sqlNumber = regexp.MustCompile(`\b(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b`)
+	sqlSpace  = regexp.MustCompile(`\s+`)
+	sqlIn     = regexp.MustCompile(`(?i)\bIN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)`)
 )
 
 // NormalizeSQL replaces literals with ? so statements aggregate by shape
 // and carry no data.
-func NormalizeSQL(q string) string {
-	q = sqlDollarQuote.ReplaceAllString(q, "?")
-	q = sqlEscString.ReplaceAllString(q, "?")
-	return normalizeSQL(sqlString.ReplaceAllString(q, "?"))
-}
+func NormalizeSQL(q string) string { return normalizeSQL(maskSQL(q, false)) }
 
 // NormalizeMySQL is NormalizeSQL for the MySQL dialect.
-func NormalizeMySQL(q string) string {
-	return normalizeSQL(mysqlString.ReplaceAllString(q, "?"))
+func NormalizeMySQL(q string) string { return normalizeSQL(maskSQL(q, true)) }
+
+// maskSQL replaces the strings of a statement with ? and drops its comments.
+// It goes through both at once: an apostrophe in a comment opens no string,
+// and "--" in a string opens no comment. What is not closed (the capture is
+// cut) goes on to the end.
+func maskSQL(q string, mysql bool) string {
+	var out strings.Builder
+	// upTo returns the position after the next end from i on
+	upTo := func(i int, end string) int {
+		if n := strings.Index(q[i:], end); n >= 0 {
+			return i + n + len(end)
+		}
+		return len(q)
+	}
+	// quoted returns the position after the quoted text that starts at i
+	quoted := func(i int, escapes bool) int {
+		c := q[i]
+		for i++; i < len(q); i++ {
+			switch {
+			case escapes && q[i] == '\\':
+				i++
+			case q[i] == c && i+1 < len(q) && q[i+1] == c:
+				i++
+			case q[i] == c:
+				return i + 1
+			}
+		}
+		return len(q)
+	}
+	for i := 0; i < len(q); {
+		c, rest := q[i], q[i:]
+		switch {
+		case mysql && strings.HasPrefix(rest, "/*!"): // is run: /*!40101 SET ... */
+			for i += 3; i < len(q) && isDigit(q[i]); i++ {
+			}
+		case mysql && strings.HasPrefix(rest, "*/"):
+			i += 2
+		case strings.HasPrefix(rest, "/*"):
+			i = upTo(i+2, "*/")
+			out.WriteByte(' ')
+		case mysql && c == '#',
+			strings.HasPrefix(rest, "--") && (!mysql || len(rest) == 2 || rest[2] <= ' '):
+			i = upTo(i, "\n")
+			out.WriteByte(' ')
+		case c == '\'' && !mysql && escapePrefix(q[:i]): // Postgres: E'...'
+			s := out.String()
+			out.Reset()
+			out.WriteString(s[:len(s)-1] + "?")
+			i = quoted(i, true)
+		case c == '\'' || c == '"' && mysql:
+			i = quoted(i, mysql)
+			out.WriteByte('?')
+		case c == '"' || c == '`': // an identifier
+			j := quoted(i, false)
+			out.WriteString(q[i:j])
+			i = j
+		case c == '$' && !mysql && (i == 0 || !isIdent(q[i-1])) && dollarTag(rest) != "":
+			tag := dollarTag(rest)
+			i = upTo(i+len(tag), tag)
+			out.WriteByte('?')
+		default:
+			out.WriteByte(c)
+			i++
+		}
+	}
+	return out.String()
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func isIdent(c byte) bool {
+	return c == '_' || c >= 0x80 || isDigit(c) || c|0x20 >= 'a' && c|0x20 <= 'z'
+}
+
+// escapePrefix reports whether the text before a quote ends with the E of a
+// string with backslash escapes.
+func escapePrefix(s string) bool {
+	n := len(s)
+	return n > 0 && s[n-1]|0x20 == 'e' && (n == 1 || !isIdent(s[n-2]))
+}
+
+// dollarTag returns the $$ or $tag$ that s starts with, or "". $1 is a
+// parameter.
+func dollarTag(s string) string {
+	for i := 1; i < len(s); i++ {
+		if s[i] == '$' {
+			return s[:i+1]
+		}
+		if !isIdent(s[i]) || i == 1 && isDigit(s[i]) {
+			break
+		}
+	}
+	return ""
 }
 
 // normalizeSQL does what is left once strings are replaced.
@@ -188,6 +269,14 @@ func ParseDBRequest(proto uint8, b []byte) string {
 		if len(b) > 5 {
 			plen := int(b[0]) | int(b[1])<<8 | int(b[2])<<16
 			q := b[5:]
+			// Clients of MySQL 8 send query attributes first: how many, and
+			// how many sets of them. No statement starts with such a byte.
+			if len(q) > 2 && q[1] == 1 {
+				if q[0] != 0 {
+					return "(query with attributes)"
+				}
+				q, plen = q[2:], plen-2
+			}
 			if plen-1 > len(q) {
 				return truncatedSQL(string(q), NormalizeMySQL)
 			}
@@ -209,8 +298,18 @@ func ParseDBRequest(proto uint8, b []byte) string {
 			api += " (long poll)"
 		}
 		// clientId: nullable string after the correlation id
-		if n := int(int16(be16(b[12:]))); n > 0 && 14+n <= len(b) {
-			api += " client=" + string(b[14:14+n])
+		n := int(int16(be16(b[12:])))
+		if n > 0 {
+			id := string(b[14:min(14+n, len(b))])
+			if n > maxKafkaClient || !printable(id) {
+				return ""
+			}
+			return api + " client=" + id
+		}
+		// The reply of a broker starts with a correlation id, which reads as a
+		// Produce request while it is small. Producers do have a client id.
+		if n < -1 || be16(b[4:]) == 0 && n <= 0 {
+			return ""
 		}
 		return api
 	case protoMongo:
@@ -221,6 +320,19 @@ func ParseDBRequest(proto uint8, b []byte) string {
 		}
 	}
 	return "(unknown)"
+}
+
+// maxKafkaClient is the length from which on a client id is taken for other
+// data: Kafka itself has no limit.
+const maxKafkaClient = 255
+
+func printable(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // redisCommands are the commands accepted as client requests. A Redis

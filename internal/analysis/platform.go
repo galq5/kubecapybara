@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/galq5/kubecapybara/internal/model"
 )
@@ -55,8 +56,16 @@ func ControlPlane(v *View) []ControlPlaneComponent {
 			continue
 		}
 		c := ControlPlaneComponent{Role: role, Endpoint: e.Endpoint}
+		var recent int32
+		var last time.Time
 		for _, ct := range e.Pod.Containers {
 			c.Restarts += ct.Restarts
+			if ct.Restarts > 0 && ct.LastFinished.After(v.From.Add(-30*time.Minute)) {
+				recent += ct.Restarts
+				if ct.LastFinished.After(last) {
+					last = ct.LastFinished
+				}
+			}
 		}
 		s := e.Stats
 		if sc := s.Sched; sc != nil {
@@ -83,8 +92,8 @@ func ControlPlane(v *View) []ControlPlaneComponent {
 			c.DNSP99 = d.Lat.P99()
 			c.DNSErrRate = ratio(float64(d.RCodes["SERVFAIL"]+d.Timeouts), float64(d.Queries))
 		}
-		if c.Restarts > 0 {
-			c.Problems = append(c.Problems, fmt.Sprintf("%d restarts", c.Restarts))
+		if recent > 0 { // they count from when the pod was made, maybe years ago
+			c.Problems = append(c.Problems, fmt.Sprintf("restarted %s ago (%d restarts in all)", v.To.Sub(last).Round(time.Second), recent))
 		}
 		// The runnable-wait share is high for a mostly sleeping pod even
 		// when its absolute scheduling delay is tiny (a 0.007-core CoreDNS

@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
+	"runtime/debug"
+	rtmetrics "runtime/metrics"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf/rlimit"
@@ -62,13 +66,18 @@ type Collector interface {
 
 // Agent is the node agent.
 type Agent struct {
-	saveMu   sync.Mutex
+	saveMu sync.Mutex
+	// savedUntil is the start of the newest rollup on disk.
+	savedUntil time.Time
+	savedEvent uint64 // number of the newest event in the segment files
+	// heapOver counts the minutes in a row with too much in memory.
+	heapOver int
 	cfg      Config
 	log      *slog.Logger
 	resolver *cgroups.Resolver
 	store    *Store
 	rec      *Recorder
-	clock    clock
+	clock    *clock
 	metrics  *metrics
 
 	collectors []Collector
@@ -219,11 +228,14 @@ func (a *Agent) Run(ctx context.Context) error {
 	saving := make(chan struct{}, 1)
 	defer func() {
 		save.Wait()
-		if err := a.SaveState(); err != nil {
+		if err := a.SaveState(true); err != nil {
 			a.log.Warn("could not save state", "err", err)
 		}
 	}()
-	lastSave := time.Now()
+	lastSave, lastFull := time.Now(), time.Now()
+	var savedRev atomic.Int64 // of the crash reports on disk
+	savedRev.Store(int64(a.rec.CrashRev()))
+	lastCheck := time.Now()
 
 	if a.cfg.Token == "" {
 		a.log.Warn("API authentication disabled: anyone who can reach the agent port can read process command lines and traffic data; set CAPYBARA_TOKEN")
@@ -252,14 +264,29 @@ func (a *Agent) Run(ctx context.Context) error {
 		case now := <-t.C:
 			a.Tick(last, now)
 			last = now
+			if now.Sub(lastCheck) >= time.Minute {
+				lastCheck = now
+				a.limitHistory(heapLive(), debug.SetMemoryLimit(-1))
+			}
 			if a.cfg.StateDir != "" && now.Sub(lastSave) >= time.Minute && len(saving) == 0 {
 				lastSave = now
+				write := a.SaveRollups
+				if rev := int64(a.rec.CrashRev()); rev != savedRev.Load() && now.Sub(lastFull) >= crashSaveEvery {
+					lastFull = now
+					write = func() error {
+						err := a.SaveState(false)
+						if err == nil {
+							savedRev.Store(rev)
+						}
+						return err
+					}
+				}
 				saving <- struct{}{}
 				save.Add(1)
 				go func() {
 					defer save.Done()
 					defer func() { <-saving }()
-					if err := a.SaveState(); err != nil {
+					if err := write(); err != nil {
 						a.log.Warn("could not save state", "err", err)
 					}
 				}()
@@ -268,8 +295,41 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
+// crashSaveEvery is how often new crash reports are written at most: the file
+// has all of them.
+const crashSaveEvery = 5 * time.Minute
+
+// heapLive is the memory in use after the last garbage collection.
+func heapLive() uint64 {
+	s := []rtmetrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	rtmetrics.Read(s)
+	if s[0].Value.Kind() != rtmetrics.KindUint64 {
+		return 0
+	}
+	return s[0].Value.Uint64()
+}
+
+// limitHistory forgets the oldest minutes when the history of a busy node
+// does not fit into the memory limit: a shorter history is better than an
+// agent that is killed. limit is that of the Go heap.
+func (a *Agent) limitHistory(live uint64, limit int64) {
+	if limit <= 0 || limit == math.MaxInt64 || live <= uint64(limit)/3*2 {
+		a.heapOver = 0
+		return
+	}
+	if a.heapOver++; a.heapOver < 3 { // not for a few large requests
+		return
+	}
+	a.heapOver = 0 // it takes a garbage collection to see what this has freed
+	if oldest, ok := a.store.Shrink(); ok {
+		a.log.Warn("memory limit reached: keeping a shorter history (raise the memory limit or lower the retention)",
+			"oldest", oldest.Format(time.RFC3339), "heap", live>>20, "limit", limit>>20)
+	}
+}
+
 // Tick collects one window.
 func (a *Agent) Tick(start, end time.Time) {
+	a.clock.sync(time.Now())
 	w := NewWindow(start, end)
 	for _, c := range a.collectors {
 		func() {
@@ -332,6 +392,7 @@ func (a *Agent) Snapshot(from, to time.Time, lite bool) *model.Snapshot {
 		snap.Crashes = a.rec.Crashes(from, to)
 		snap.Startups = a.rec.Startups(from, to)
 		snap.Series = a.rec.Series(from, to)
+		snap.MemTrend = a.rec.MemTrend(from)
 	}
 	if snap.From.IsZero() {
 		snap.From = from

@@ -361,7 +361,7 @@ var causeRank = map[string]int{
 	"cpu-runqueue": 2, "cpu-throttling": 2, "disk-latency": 2, "files": 2, "accept-queue": 2, "zero-window": 2,
 	"node-network": 2, "conntrack": 2, "control-plane": 2, "slow-node": 2,
 	"dns-errors": 3, "dns-slow": 3, "refused": 3, "connect-timeouts": 3, "retransmits": 3, "mtu": 3, "drops": 3,
-	"policy-denials": 3, "connect-errors": 3, "connect-storm": 3, "churn": 3, "service-balance": 3,
+	"policy-denials": 3, "service-without-pods": 3, "connect-errors": 3, "connect-storm": 3, "churn": 3, "service-balance": 3,
 	"db": 4, "sip-failures": 4, "sip-slow-setup": 4, "sip-retransmissions": 4, "rtp-loss": 4, "rtp-jitter": 4, "rtp-one-way": 4,
 	"http": 5, "slo-burn": 5, "outlier-replica": 6, "regression": 7,
 }

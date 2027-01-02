@@ -36,6 +36,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define TASK_RUNNING 0
 #define TASK_INTERRUPTIBLE 1
 #define TASK_UNINTERRUPTIBLE 2
+#define TASK_NOLOAD 0x400
 #define TASK_DEAD 0x80
 
 /*
@@ -272,6 +273,8 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 		/* preempted tasks stay runnable whatever __state says */
 		if (preempt || state == TASK_RUNNING)
 			kind = K_RUNQ;
+		else if (state & TASK_NOLOAD)
+			kind = K_OTHER; /* TASK_IDLE: a kernel thread without work */
 		else if (state & TASK_UNINTERRUPTIBLE)
 			kind = K_DISK;
 		else

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	"github.com/galq5/kubecapybara/internal/analysis"
 	cmodel "github.com/galq5/kubecapybara/internal/model"
@@ -45,6 +47,8 @@ type Options struct {
 	Namespace string
 	Interval  time.Duration
 	Window    time.Duration
+	// ASCII is for terminals that cannot show anything else.
+	ASCII bool
 }
 
 // Tab names. The first ten are always shown and reached with 1-9 and 0;
@@ -102,14 +106,19 @@ type keyMap struct {
 	Next, Prev, Jump, VoIP, Up, Down, Enter, Back, Filter, Sort, Hosts, Left, Right, PrevSect, NextSect, Refresh, Help, Quit key.Binding
 }
 
-func newKeys() keyMap {
+func newKeys(ascii bool) keyMap {
+	left, right, up, down := "←", "→", "↑", "↓"
+	if ascii {
+		// words: as characters they would read as the keys < > ^ v
+		left, right, up, down = "left", "right", "up", "down"
+	}
 	return keyMap{
-		Next:   key.NewBinding(key.WithKeys("tab", "right", "l"), key.WithHelp("tab/→", "next tab")),
-		Prev:   key.NewBinding(key.WithKeys("shift+tab", "left", "h"), key.WithHelp("⇧tab/←", "prev tab")),
+		Next:   key.NewBinding(key.WithKeys("tab", "right", "l"), key.WithHelp("tab/"+right, "next tab")),
+		Prev:   key.NewBinding(key.WithKeys("shift+tab", "left", "h"), key.WithHelp("shift+tab/"+left, "prev tab")),
 		Jump:   key.NewBinding(key.WithKeys("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"), key.WithHelp("1-0", "jump to tab")),
 		VoIP:   key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "VoIP tab")),
-		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
-		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
+		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp(up+"/k", "up")),
+		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp(down+"/j", "down")),
 		Enter:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "details")),
 		Back:   key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back / clear filter")),
 		Filter: key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter")),
@@ -192,20 +201,31 @@ func newModel(load Loader, opts Options) *model {
 	s := table.DefaultStyles()
 	s.Header = s.Header.Bold(true).BorderStyle(lipgloss.NormalBorder()).BorderBottom(true).BorderForeground(lipgloss.Color("8"))
 	s.Selected = s.Selected.Foreground(lipgloss.Color("0")).Background(lipgloss.Color("14")).Bold(false)
+	if monochrome() {
+		// the padding of the first cell holds the mark
+		s.Selected = s.Selected.Transform(func(row string) string { return ">" + strings.TrimPrefix(row, " ") })
+	}
 	t.SetStyles(s)
 	h := help.New()
 	return &model{
 		load: load, opts: opts, st: render.Style{Color: true}, filter: ti, loading: true, tab: tabOverview,
-		keys: newKeys(), help: h, tbl: t, sortIdx: map[string]int{}, selected: map[string]string{},
+		keys: newKeys(opts.ASCII), help: h, tbl: t, sortIdx: map[string]int{}, selected: map[string]string{},
 	}
 }
 
 // Run starts the dashboard and blocks until the user quits.
 func Run(load Loader, opts Options) error {
-	p := tea.NewProgram(newModel(load, opts), tea.WithAltScreen(), tea.WithMouseCellMotion())
-	_, err := p.Run()
+	popts := []tea.ProgramOption{tea.WithAltScreen(), tea.WithMouseCellMotion()}
+	if opts.ASCII {
+		popts = append(popts, tea.WithOutput(render.ASCIITerminal{F: os.Stdout}))
+	}
+	_, err := tea.NewProgram(newModel(load, opts), popts...).Run()
 	return err
 }
+
+// monochrome reports whether the terminal has no colors (many serial
+// consoles, NO_COLOR): what is selected then needs a mark to be seen.
+func monochrome() bool { return lipgloss.ColorProfile() == termenv.Ascii }
 
 func (m *model) Init() tea.Cmd { return tea.Batch(m.fetch(), tick(m.opts.Interval)) }
 
@@ -341,6 +361,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.filtering {
 			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
 			case "enter":
 				m.filtering = false
 				m.filter.Blur()
@@ -461,9 +483,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.tableTab() {
 				var cmd tea.Cmd
 				m.tbl, cmd = m.tbl.Update(msg)
-				if c := m.tbl.Cursor(); c >= 0 && c < len(m.rowIDs) {
-					m.selected[m.tab] = m.rowIDs[c]
-				}
+				m.keepSelection()
 				cmds = append(cmds, cmd)
 			} else {
 				var cmd tea.Cmd
@@ -476,8 +496,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch msg.Button {
 			case tea.MouseButtonWheelUp:
 				m.tbl.MoveUp(3)
+				m.keepSelection()
 			case tea.MouseButtonWheelDown:
 				m.tbl.MoveDown(3)
+				m.keepSelection()
 			}
 		} else {
 			var cmd tea.Cmd
@@ -487,6 +509,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	m.syncKeys()
 	return m, tea.Batch(cmds...)
+}
+
+// keepSelection remembers the row under the cursor: the next refresh, which
+// may order the rows differently, selects it again.
+func (m *model) keepSelection() {
+	if c := m.tbl.Cursor(); c >= 0 && c < len(m.rowIDs) {
+		m.selected[m.tab] = m.rowIDs[c]
+	}
 }
 
 func (m *model) resize() {
@@ -537,9 +567,9 @@ func (m *model) refresh(resetScroll bool) {
 	var b textBuf
 	switch {
 	case m.res == nil && m.err != nil:
-		fmt.Fprintf(&b, "error: %v\n", m.err)
+		fmt.Fprintln(&b, render.Wrap(m.st, fmt.Sprintf("error: %v", m.err), 2))
 	case m.res == nil:
-		b.WriteString("loading data from agents…\n")
+		b.WriteString("loading data from agents...\n")
 	default:
 		m.renderText(&b)
 	}
@@ -886,8 +916,12 @@ func (m *model) renderOverview(b *textBuf) {
 		}
 	} else {
 		m.probKey = m.problems[m.probCursor].Key
+		sel := "↑/↓"
+		if m.opts.ASCII {
+			sel = "up/down"
+		}
 		fmt.Fprintln(b, render.Wrap(st, fmt.Sprintf("%d problem(s): %s %d  %s %d  %s", crit+warn, st.Crit("crit"), crit, st.Warn("warn"), warn,
-			st.Dim("· findings about one workload are one problem, likely causes first · ↑/↓ select · enter: evidence and what to do")), 2))
+			st.Dim("· findings about one workload are one problem, likely causes first · "+sel+" select · enter: evidence and what to do")), 2))
 		fmt.Fprintln(b)
 	}
 	inner := st
@@ -1045,10 +1079,14 @@ func (m *model) clip(s string) string {
 // titleLine fits what matters most first: errors, then the number of
 // findings, then context for as long as there is room.
 func (m *model) titleLine() string {
-	head := brandStyle.Render("🦫 kubecapybara ")
-	if m.width < 60 {
-		head = brandStyle.Render("🦫 ")
+	logo, name := "🦫 ", "kubecapybara "
+	if m.opts.ASCII {
+		logo = ""
 	}
+	if m.width < 60 && logo != "" {
+		name = ""
+	}
+	head := brandStyle.Render(logo + name)
 	room := func(s string) bool { return lipgloss.Width(head)+lipgloss.Width(s) <= m.width }
 	if m.err != nil {
 		head += critBadge.Render("error: "+truncate(m.err.Error(), max(12, min(60, m.width-40)))) + " "
@@ -1117,7 +1155,9 @@ func (m *model) tabBar() string {
 			case mode == 2:
 				name = ""
 			}
-			if t == m.tab {
+			if t == m.tab && monochrome() {
+				tb = append(tb, "["+label(i, name)+"]")
+			} else if t == m.tab {
 				tb = append(tb, tabActive.Render(label(i, name)))
 			} else {
 				tb = append(tb, tabInactive.Render(label(i, name)))
@@ -1135,7 +1175,7 @@ func (m *model) tabBar() string {
 
 func (m *model) View() string {
 	if !m.ready {
-		return "starting…"
+		return "starting..."
 	}
 	m.syncKeys()
 	var body string

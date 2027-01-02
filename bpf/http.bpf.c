@@ -25,7 +25,15 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define ROLE_CLIENT 1
 #define ROLE_SERVER 2
 #define REQ_MAX 96
+/* A request without a reply for longer does not hold back the next one: the
+ * reply may have gone unseen. */
+#define PIPELINE_NS (1000ULL * 1000 * 1000)
 #define RESP_MAX 16
+/* Buffers of a writev() that are looked at. */
+#define MAX_IOV 32
+/* A first buffer shorter than this is only a header or a part of it (a power
+ * of two: see the mask in on_data). */
+#define IOV_HEAD 16
 
 #define PROTO_HTTP 1
 #define PROTO_POSTGRES 2
@@ -68,12 +76,22 @@ struct conn_key {
 	__u32 fd;
 };
 
+/* what one system call reads or writes */
+struct io {
+	__u64 buf;
+	__s64 n;    /* bytes at buf */
+	__u64 next; /* second buffer of a writev(), or 0 */
+	__s64 next_n;
+	__s64 len;  /* bytes in all buffers */
+};
+
 struct pending_req {
 	__u64 ts;
 	__u8 role;
 	__u8 proto;
 	__u8 off; /* offset of the request inside req[] (coalesced CQL frames) */
-	__u8 _pad[5];
+	__u8 _pad;
+	__u32 sock; /* see socket_of() */
 	char req[REQ_MAX];
 };
 
@@ -118,6 +136,21 @@ struct {
 	__type(value, struct pending_req);
 } pending_mux SEC(".maps");
 
+/* Connections with Kafka or MongoDB requests. Java clients of Kafka and Go
+ * clients of MongoDB read the size of a reply on its own. */
+struct mux_conn {
+	__u32 sock;
+	__u32 size; /* what is left of the reply after the size, or 0 */
+	__u32 proto;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct conn_key);
+	__type(value, struct mux_conn);
+} mux_conns SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 1024 * 1024);
@@ -131,8 +164,10 @@ const struct http_event *unused_http_event __attribute__((unused));
 /* L7 parsing must only see socket I/O: the read/write tracepoints also fire
  * for files, pipes and ttys, and file contents that happen to start with
  * HTTP/DB headers caused bogus routes/statements (a SQLite write looked like
- * a Kafka Produce request with a 30s latency). */
-static __always_inline int is_socket_fd(__u32 fd)
+ * a Kafka Produce request with a 30s latency). Returns the inode number of the
+ * socket, or 0: the next connection of a process often has the same fd, but
+ * never the same inode. */
+static __always_inline __u32 socket_of(__u32 fd)
 {
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	struct files_struct *files = BPF_CORE_READ(task, files);
@@ -156,7 +191,9 @@ static __always_inline int is_socket_fd(__u32 fd)
 	if (!inode)
 		return 0;
 	mode = BPF_CORE_READ(inode, i_mode);
-	return (mode & CAPY_S_IFMT) == CAPY_S_IFSOCK;
+	if ((mode & CAPY_S_IFMT) != CAPY_S_IFSOCK)
+		return 0;
+	return (__u32)BPF_CORE_READ(inode, i_ino);
 }
 
 static __always_inline int is_request(const char *b)
@@ -275,27 +312,44 @@ static __always_inline void emit(struct pending_req *p, const char *resp, __u32 
 	bpf_ringbuf_submit(ev, 0);
 }
 
-static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
+static __always_inline void on_data(__u32 fd, const struct io *io, int is_read)
 {
+	__s64 len = io->len;
 	__u32 zero = 0;
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	struct conn_key key = { .tgid = pid_tgid >> 32, .fd = fd };
 	struct pending_req *req;
-	__u32 n;
+	__u32 n, sock;
 
 	/* DB replies can be tiny (redis "+OK\r\n") */
-	if (len < 1 || !buf || !is_socket_fd(fd))
+	if (io->n < 1 || !io->buf)
+		return;
+	sock = socket_of(fd);
+	if (!sock)
 		return;
 	req = bpf_map_lookup_elem(&scratch, &zero);
 	if (!req)
 		return;
-	n = len > REQ_MAX ? REQ_MAX : (__u32)len;
+	n = io->n > REQ_MAX ? REQ_MAX : (__u32)io->n;
 	n &= 0x7f;
 	if (n > REQ_MAX)
 		n = REQ_MAX;
 	__builtin_memset(req->req, 0, REQ_MAX);
-	if (bpf_probe_read_user(req->req, n, (void *)buf))
+	req->sock = sock;
+	if (bpf_probe_read_user(req->req, n, (void *)io->buf))
 		return;
+	if (io->next && io->next_n > 0 && n < IOV_HEAD) {
+		__u32 k = io->next_n > REQ_MAX - IOV_HEAD ? REQ_MAX - IOV_HEAD : (__u32)io->next_n;
+
+		/* the compiler knows that n is small and would leave the mask out,
+		 * the verifier does not know it */
+		asm volatile("%0 &= 15" : "+r"(n));
+		k &= 0x7f;
+		if (k > REQ_MAX - IOV_HEAD)
+			k = REQ_MAX - IOV_HEAD;
+		if (bpf_probe_read_user(req->req + n, k, (void *)io->next))
+			return;
+	}
 
 	if (is_request(req->req)) {
 		req->ts = bpf_ktime_get_ns();
@@ -308,7 +362,7 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 		struct pending_req *p = bpf_map_lookup_elem(&pending, &key);
 		const char *resp = req->req;
 
-		if (!p || p->proto != PROTO_HTTP)
+		if (!p || p->proto != PROTO_HTTP || p->sock != sock)
 			return;
 		if (is_interim(resp)) {
 			/* keep waiting, unless the final response came in the
@@ -336,6 +390,15 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 			req->proto = proto;
 			req->off = 0;
 			bpf_map_update_elem(&pending_mux, &mk, req, BPF_ANY);
+			if (proto == PROTO_KAFKA || proto == PROTO_MONGO) {
+				struct mux_conn *c = bpf_map_lookup_elem(&mux_conns, &key);
+
+				if (!c || c->sock != sock || c->proto != proto) {
+					struct mux_conn nc = { .sock = sock, .proto = proto };
+
+					bpf_map_update_elem(&mux_conns, &key, &nc, BPF_ANY);
+				}
+			}
 			if (proto == PROTO_CASSANDRA) {
 				/* drivers coalesce frames: register the following ones that
 				 * start inside the captured bytes too */
@@ -365,7 +428,15 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 		}
 		proto = db_proto(req->req, len);
 		if (proto) {
+			struct pending_req *first = bpf_map_lookup_elem(&pending, &key);
+
 			req->ts = bpf_ktime_get_ns();
+			/* several requests written before anything is read: the
+			 * first reply answers the first of them. Memcached
+			 * does not answer "noreply" requests at all. */
+			if (first && first->sock == sock && first->proto == proto && proto != PROTO_MEMCACHED &&
+			    req->ts - first->ts < PIPELINE_NS)
+				return;
 			req->role = ROLE_CLIENT;
 			req->proto = proto;
 			bpf_map_update_elem(&pending, &key, req, BPF_ANY);
@@ -376,7 +447,7 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 	{
 		struct pending_req *p = bpf_map_lookup_elem(&pending, &key);
 
-		if (p && p->proto != PROTO_HTTP) {
+		if (p && p->sock == sock && p->proto != PROTO_HTTP) {
 			emit(p, req->req, key.tgid);
 			bpf_map_delete_elem(&pending, &key);
 			return;
@@ -387,8 +458,28 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 		struct mux_key mk = { .tgid = key.tgid, .fd = fd };
 		struct pending_req *p;
 		const char *b = req->req;
+		struct mux_conn *c = bpf_map_lookup_elem(&mux_conns, &key);
 
-		if (((__u8)b[0] & 0x80) && ((__u8)b[0] & 0x7f) >= 3 && ((__u8)b[0] & 0x7f) <= 5) {
+		if (c && c->sock == sock) {
+			__u32 left = c->size;
+
+			if (len == 4) {
+				/* that of MongoDB includes itself */
+				c->size = c->proto == PROTO_MONGO ? le32(b) - 4 : be32(b);
+				return;
+			}
+			if (left) {
+				/* next are the correlation id, or requestID and responseTo */
+				c->size = 0;
+				if (len > left)
+					return;
+				mk.proto = c->proto;
+				mk.id = c->proto == PROTO_MONGO ? le32(b + 4) : be32(b);
+			}
+		}
+		if (mk.proto) {
+			/* known from the size */
+		} else if (((__u8)b[0] & 0x80) && ((__u8)b[0] & 0x7f) >= 3 && ((__u8)b[0] & 0x7f) <= 5) {
 			mk.proto = PROTO_CASSANDRA;
 			mk.id = ((__u32)(__u8)b[2] << 8) | (__u8)b[3];
 		} else if (le32(b + 12) == 2013 || le32(b + 12) == 1) {
@@ -399,7 +490,7 @@ static __always_inline void on_data(__u32 fd, __u64 buf, __s64 len, int is_read)
 			mk.id = be32(b + 4);
 		}
 		p = bpf_map_lookup_elem(&pending_mux, &mk);
-		if (!p)
+		if (!p || p->sock != sock)
 			return;
 		emit(p, req->req, key.tgid);
 		bpf_map_delete_elem(&pending_mux, &mk);
@@ -422,8 +513,11 @@ static __always_inline int exit_read(struct sys_exit_ctx *ctx)
 
 	if (!a)
 		return 0;
-	if (ctx->ret > 0)
-		on_data(a->fd, a->buf, ctx->ret, 1);
+	if (ctx->ret > 0) {
+		struct io io = { .buf = a->buf, .n = ctx->ret, .len = ctx->ret };
+
+		on_data(a->fd, &io, 1);
+	}
 	bpf_map_delete_elem(&reads, &id);
 	return 0;
 }
@@ -440,27 +534,44 @@ int enter_recvfrom_tp(struct sys_enter_ctx *ctx) { return enter_read(ctx); }
 SEC("tracepoint/syscalls/sys_exit_recvfrom")
 int exit_recvfrom_tp(struct sys_exit_ctx *ctx) { return exit_read(ctx); }
 
-SEC("tracepoint/syscalls/sys_enter_write")
-int enter_write_tp(struct sys_enter_ctx *ctx)
+static __always_inline int enter_write(struct sys_enter_ctx *ctx)
 {
-	on_data((__u32)ctx->args[0], ctx->args[1], (__s64)ctx->args[2], 0);
+	struct io io = { .buf = ctx->args[1], .n = ctx->args[2], .len = ctx->args[2] };
+
+	on_data((__u32)ctx->args[0], &io, 0);
 	return 0;
 }
 
+SEC("tracepoint/syscalls/sys_enter_write")
+int enter_write_tp(struct sys_enter_ctx *ctx) { return enter_write(ctx); }
+
 SEC("tracepoint/syscalls/sys_enter_sendto")
-int enter_sendto_tp(struct sys_enter_ctx *ctx)
-{
-	on_data((__u32)ctx->args[0], ctx->args[1], (__s64)ctx->args[2], 0);
-	return 0;
-}
+int enter_sendto_tp(struct sys_enter_ctx *ctx) { return enter_write(ctx); }
 
 SEC("tracepoint/syscalls/sys_enter_writev")
 int enter_writev_tp(struct sys_enter_ctx *ctx)
 {
+	const struct iovec *vec = (const struct iovec *)ctx->args[1];
+	__u32 i, vlen = ctx->args[2];
 	struct iovec iov = {};
+	struct io io = {};
 
-	if (bpf_probe_read_user(&iov, sizeof(iov), (void *)ctx->args[1]))
+	if (bpf_probe_read_user(&iov, sizeof(iov), vec))
 		return 0;
-	on_data((__u32)ctx->args[0], (__u64)iov.iov_base, (__s64)iov.iov_len, 0);
+	io.buf = (__u64)iov.iov_base;
+	io.n = io.len = iov.iov_len;
+	/* the length in a header is that of the whole message */
+	for (i = 1; i < MAX_IOV; i++) {
+		if (i >= vlen)
+			break;
+		if (bpf_probe_read_user(&iov, sizeof(iov), vec + i))
+			return 0;
+		if (i == 1) {
+			io.next = (__u64)iov.iov_base;
+			io.next_n = iov.iov_len;
+		}
+		io.len += iov.iov_len;
+	}
+	on_data((__u32)ctx->args[0], &io, 0);
 	return 0;
 }

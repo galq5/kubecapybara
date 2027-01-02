@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,20 +93,28 @@ type Hub struct {
 	start  func(stop <-chan struct{})
 	ready  atomic.Bool
 
-	metaMu sync.Mutex
-	meta   *k8smeta.Meta
+	metaMu  sync.Mutex
+	meta    *k8smeta.Meta
+	deleted []deletedPod // since meta was built
 
 	cacheMu sync.Mutex
 	cache   map[cacheKey]*entry
 
-	changesMu sync.Mutex
-	changes   []k8smeta.Change
-	changesAt time.Time
+	changesMu  sync.Mutex
+	changes    []k8smeta.Change
+	changesAt  time.Time // of changes
+	changesTry time.Time // of the last attempt to load them
+	changesErr error     // of that attempt
 
 	stats struct {
 		requests, cacheHits, fanouts, agentErrors atomic.Uint64
-		lastFanoutMs, agents                      atomic.Int64
+		lastFanoutMs                              atomic.Int64
 	}
+}
+
+type deletedPod struct {
+	pod *corev1.Pod
+	at  time.Time
 }
 
 type cacheKey struct {
@@ -117,8 +126,11 @@ type entry struct {
 	done  chan struct{}
 	at    time.Time
 	snaps []*model.Snapshot
-	errs  []string
+	errs  []agentError
 }
+
+// agentError is the error of an agent, or of the hub when it has no node.
+type agentError struct{ node, text string }
 
 // New creates a hub and registers its informers. Call Start before serving.
 func New(cfg Config, cs kubernetes.Interface, log *slog.Logger) (*Hub, error) {
@@ -150,6 +162,10 @@ func New(cfg Config, cs kubernetes.Interface, log *slog.Logger) (*Hub, error) {
 	}
 	f := informers.NewSharedInformerFactoryWithOptions(cs, 0, informers.WithTransform(slim))
 	h.pods = f.Core().V1().Pods().Lister()
+	// also the pods that live for less than the time between two refreshes
+	if _, err := f.Core().V1().Pods().Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{DeleteFunc: h.podDeleted}); err != nil {
+		return nil, err
+	}
 	h.svcs = f.Core().V1().Services().Lister()
 	h.nodes = f.Core().V1().Nodes().Lister()
 	h.rss = f.Apps().V1().ReplicaSets().Lister()
@@ -174,8 +190,10 @@ func slim(obj any) (any, error) {
 		m.SetManagedFields(nil)
 		if a := m.GetAnnotations(); len(a) > 0 {
 			keep := map[string]string{}
-			if r, ok := a["deployment.kubernetes.io/revision"]; ok {
-				keep["deployment.kubernetes.io/revision"] = r
+			for _, k := range []string{k8smeta.AnnRevision, k8smeta.AnnRevisionHistory, k8smeta.AnnMirror} {
+				if v, ok := a[k]; ok {
+					keep[k] = v
+				}
 			}
 			m.SetAnnotations(keep)
 		}
@@ -195,11 +213,41 @@ func (h *Hub) Start(ctx context.Context) error {
 	if !cache.WaitForCacheSync(ctx.Done(), h.synced...) {
 		return errors.New("informer caches did not sync")
 	}
+	// the pods that were deleted before this hub was started
+	gctx, cancel := context.WithTimeout(ctx, 5*time.Second) // nobody can ask until it is done
+	defer cancel()
+	if err := h.Meta().LoadGone(gctx, h.cs); err != nil {
+		h.log.Warn("names of deleted pods are not known", "err", err)
+	}
 	h.ready.Store(true)
+	// pods that come and go while nobody asks are to be known as well
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			h.Meta()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
 	return nil
 }
 
 // ---------------------------------------------------------------- metadata
+
+func (h *Hub) podDeleted(obj any) {
+	if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = t.Obj
+	}
+	if p, ok := obj.(*corev1.Pod); ok {
+		h.metaMu.Lock()
+		h.deleted = append(h.deleted, deletedPod{p, time.Now()})
+		h.metaMu.Unlock()
+	}
+}
 
 // Meta returns cluster metadata, rebuilt from the informer caches at most
 // every MetaRefresh.
@@ -218,22 +266,20 @@ func (h *Hub) Meta() *k8smeta.Meta {
 	var sl []*discoveryv1.EndpointSlice
 	sl, _ = h.slices.List(labels.Everything())
 	o.APIServer = sl
-	h.meta = k8smeta.FromObjects(o, h.cfg.ClusterDomain)
+	m := k8smeta.FromObjects(o, h.cfg.ClusterDomain)
+	for _, d := range h.deleted {
+		m.AddGone(d.pod, d.at)
+	}
+	h.deleted = nil
+	m.KeepGone(h.meta, k8smeta.GoneFor)
+	h.meta = m
 	return h.meta
 }
 
-// agents returns running agent pods.
-func (h *Hub) agents() []*corev1.Pod {
+// agents returns running agent pods, and the nodes whose agent does not run.
+func (h *Hub) agents() ([]*corev1.Pod, []k8smeta.MissingAgent) {
 	pods, _ := h.pods.Pods(h.cfg.AgentNamespace).List(h.sel)
-	var out []*corev1.Pod
-	for _, p := range pods {
-		if p.Status.Phase == corev1.PodRunning && p.Status.PodIP != "" && p.DeletionTimestamp == nil {
-			out = append(out, p)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Spec.NodeName < out[j].Spec.NodeName })
-	h.stats.agents.Store(int64(len(out)))
-	return out
+	return k8smeta.SplitAgents(pods, time.Now())
 }
 
 // ---------------------------------------------------------------- fan-out
@@ -278,6 +324,15 @@ func (h *Hub) roundRange(from, to time.Time, lite bool) (time.Time, time.Time) {
 
 // Snapshots returns one snapshot per agent for [from, to].
 func (h *Hub) Snapshots(ctx context.Context, from, to time.Time, lite bool) ([]*model.Snapshot, []string) {
+	snaps, errs := h.fetch(ctx, from, to, lite)
+	var texts []string
+	for _, e := range errs {
+		texts = append(texts, e.text)
+	}
+	return snaps, texts
+}
+
+func (h *Hub) fetch(ctx context.Context, from, to time.Time, lite bool) ([]*model.Snapshot, []agentError) {
 	from, to = h.roundRange(from, to, lite)
 	key := cacheKey{from.Unix(), to.Unix(), lite}
 	ttl := h.cfg.CacheTTL
@@ -318,7 +373,7 @@ func (h *Hub) Snapshots(ctx context.Context, from, to time.Time, lite bool) ([]*
 	case <-e.done:
 		return e.snaps, e.errs
 	case <-ctx.Done():
-		return nil, []string{ctx.Err().Error()}
+		return nil, []agentError{{text: ctx.Err().Error()}}
 	}
 }
 
@@ -332,7 +387,10 @@ func (h *Hub) fanout(e *entry, from, to time.Time, lite bool) {
 	if lite {
 		q.Set("lite", "1")
 	}
-	agents := h.agents()
+	agents, missing := h.agents()
+	for _, m := range missing {
+		e.errs = append(e.errs, agentError{m.Node, fmt.Sprintf("agent %s (node %s) is not running: %s", m.Pod, m.Node, m.Reason)})
+	}
 	var (
 		mu  sync.Mutex
 		wg  sync.WaitGroup
@@ -358,7 +416,7 @@ func (h *Hub) fanout(e *entry, from, to time.Time, lite bool) {
 			defer mu.Unlock()
 			if err != nil {
 				h.stats.agentErrors.Add(1)
-				e.errs = append(e.errs, fmt.Sprintf("agent %s (node %s): %v", p.Name, p.Spec.NodeName, err))
+				e.errs = append(e.errs, agentError{p.Spec.NodeName, fmt.Sprintf("agent %s (node %s): %v", p.Name, p.Spec.NodeName, err)})
 				return
 			}
 			if snap.Node == "" {
@@ -369,28 +427,39 @@ func (h *Hub) fanout(e *entry, from, to time.Time, lite bool) {
 	}
 	wg.Wait()
 	if len(agents) == 0 {
-		e.errs = append(e.errs, fmt.Sprintf("no running agents in namespace %q (selector %q)", h.cfg.AgentNamespace, h.cfg.AgentSelector))
+		e.errs = append(e.errs, agentError{text: fmt.Sprintf("no running agents in namespace %q (selector %q)", h.cfg.AgentNamespace, h.cfg.AgentSelector)})
 	}
 	sort.Slice(e.snaps, func(i, j int) bool { return e.snaps[i].Node < e.snaps[j].Node })
-	sort.Strings(e.errs)
+	sort.Slice(e.errs, func(i, j int) bool { return e.errs[i].text < e.errs[j].text })
 	e.at = time.Now()
 	h.stats.lastFanoutMs.Store(time.Since(start).Milliseconds())
 }
 
+// The changes are loaded at most every changesEvery, and those of an earlier
+// attempt serve for changesFor when the API server does not answer.
+const (
+	changesEvery = 30 * time.Second
+	changesFor   = 5 * time.Minute
+)
+
 // Changes returns cluster changes since a time. The underlying event and
-// ConfigMap LISTs run at most every 30s whatever the number of clients.
+// ConfigMap LISTs run at most every 30s whatever the number of clients, what
+// they find and whether they work.
 func (h *Hub) Changes(ctx context.Context, since time.Time) ([]k8smeta.Change, error) {
 	h.changesMu.Lock()
 	defer h.changesMu.Unlock()
-	if h.changes == nil || time.Since(h.changesAt) > 30*time.Second {
-		ch, err := k8smeta.LoadChanges(ctx, h.cs, h.Meta(), time.Now().Add(-24*time.Hour))
-		if err != nil {
-			if h.changes == nil {
-				return nil, err
-			}
-		} else {
-			h.changes, h.changesAt = ch, time.Now()
+	if time.Since(h.changesTry) > changesEvery {
+		// also for the clients that wait: not to be given up with this one
+		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		ch, err := k8smeta.LoadChanges(lctx, h.cs, h.Meta(), time.Now().Add(-24*time.Hour))
+		cancel()
+		h.changesTry, h.changesErr = time.Now(), err
+		if err == nil {
+			h.changes, h.changesAt = ch, h.changesTry
 		}
+	}
+	if h.changesErr != nil && time.Since(h.changesAt) > changesFor {
+		return nil, h.changesErr
 	}
 	var out []k8smeta.Change
 	for _, c := range h.changes {
@@ -407,9 +476,11 @@ func (h *Hub) Changes(ctx context.Context, since time.Time) ([]k8smeta.Change, e
 type SnapshotsResponse struct {
 	Snapshots []*model.Snapshot `json:"snapshots"`
 	Errors    []string          `json:"errors,omitempty"`
+	// ErrorNodes holds the node of each error, "" when it is not about one.
+	ErrorNodes []string `json:"errorNodes,omitempty"`
 	// Meta is set when requested with meta=1 (pruned for scoped requests).
 	Meta *k8smeta.Meta `json:"meta,omitempty"`
-	// Agents is the number of agents asked.
+	// Agents is the number of agents that run.
 	Agents int `json:"agents"`
 	// Scoped is true when the snapshots (and Meta) were scoped.
 	Scoped bool `json:"scoped,omitempty"`
@@ -540,8 +611,12 @@ func (h *Hub) snapshots(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	snaps, errs := h.Snapshots(r.Context(), from, to, q.Get("lite") == "1")
-	resp := SnapshotsResponse{Errors: errs, Agents: int(h.stats.agents.Load()), Scoped: sc.Active()}
+	snaps, errs := h.fetch(r.Context(), from, to, q.Get("lite") == "1")
+	agents, _ := h.agents()
+	resp := SnapshotsResponse{Agents: len(agents), Scoped: sc.Active()}
+	for _, e := range errs {
+		resp.Errors, resp.ErrorNodes = append(resp.Errors, e.text), append(resp.ErrorNodes, e.node)
+	}
 	var meta *k8smeta.Meta
 	if sc.Active() || q.Get("meta") == "1" {
 		meta = h.Meta()
@@ -609,17 +684,13 @@ func (h *Hub) forward(path string, maxSeconds int) http.HandlerFunc {
 		q := r.URL.Query()
 		node := q.Get("node")
 		q.Del("node")
-		var agent *corev1.Pod
-		for _, p := range h.agents() {
-			if p.Spec.NodeName == node {
-				agent = p
-				break
-			}
-		}
-		if agent == nil {
+		agents, _ := h.agents()
+		i := slices.IndexFunc(agents, func(p *corev1.Pod) bool { return p.Spec.NodeName == node })
+		if i < 0 {
 			http.Error(w, "no agent running on node "+node, http.StatusNotFound)
 			return
 		}
+		agent := agents[i]
 		secs, _ := strconv.Atoi(q.Get("seconds"))
 		if secs <= 0 || secs > maxSeconds {
 			secs = maxSeconds
@@ -641,7 +712,7 @@ func (h *Hub) forward(path string, maxSeconds int) http.HandlerFunc {
 }
 
 func (h *Hub) status(w http.ResponseWriter, _ *http.Request) {
-	agents := h.agents()
+	agents, _ := h.agents()
 	nodes := make([]string, 0, len(agents))
 	for _, p := range agents {
 		nodes = append(nodes, p.Spec.NodeName)
@@ -654,7 +725,11 @@ func (h *Hub) status(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Hub) metrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	fmt.Fprintf(w, "# HELP capybara_hub_agents Running agents known to the hub.\n# TYPE capybara_hub_agents gauge\ncapybara_hub_agents %d\n", h.stats.agents.Load())
+	if h.ready.Load() {
+		agents, missing := h.agents()
+		fmt.Fprintf(w, "# HELP capybara_hub_agents Running agents known to the hub.\n# TYPE capybara_hub_agents gauge\ncapybara_hub_agents %d\n", len(agents))
+		fmt.Fprintf(w, "# HELP capybara_hub_agents_missing Nodes whose agent pod does not run.\n# TYPE capybara_hub_agents_missing gauge\ncapybara_hub_agents_missing %d\n", len(missing))
+	}
 	fmt.Fprintf(w, "# HELP capybara_hub_fanout_last_seconds Duration of the last agent fan-out.\n# TYPE capybara_hub_fanout_last_seconds gauge\ncapybara_hub_fanout_last_seconds %.3f\n", float64(h.stats.lastFanoutMs.Load())/1000)
 	fmt.Fprintf(w, "# HELP capybara_hub_fanouts_total Agent fan-outs.\n# TYPE capybara_hub_fanouts_total counter\ncapybara_hub_fanouts_total %d\n", h.stats.fanouts.Load())
 	fmt.Fprintf(w, "# HELP capybara_hub_cache_hits_total Requests served from a cached or in-flight fan-out.\n# TYPE capybara_hub_cache_hits_total counter\ncapybara_hub_cache_hits_total %d\n", h.stats.cacheHits.Load())

@@ -1,12 +1,13 @@
 # kubecapybara node agent.
 #
-#   kubectl apply -f deploy/kubernetes/capybara.yaml
+#   kubectl create namespace capybara
 #   kubectl -n capybara create secret generic capybara-agent-token \
 #     --from-literal=token="$(head -c 32 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
-#   kubectl -n capybara rollout restart ds/capybara-agent
+#   kubectl apply -f deploy/kubernetes/capybara.yaml
 #
-# The token protects the agent API (process command lines, traffic data);
-# kubectl-capybara reads it from the Secret with the caller's RBAC.
+# (or `make deploy`, which does the same). The token protects the agent API
+# (process command lines, traffic data); kubectl-capybara reads it from the
+# Secret with the caller's RBAC. The agents wait for the Secret.
 #
 # The agent needs privileges to load eBPF programs (CAP_BPF, CAP_PERFMON,
 # CAP_SYS_ADMIN for cgroup attachment and older kernels), the host PID
@@ -62,7 +63,7 @@ spec:
         - operator: Exists
       containers:
         - name: agent
-          image: ghcr.io/galq5/kubecapybara-agent:latest
+          image: ghcr.io/galq5/kubecapybara-agent:0.1.0
           imagePullPolicy: IfNotPresent
           args:
             - --listen=:9876
@@ -76,14 +77,19 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            # API token (create it first, see the top of this file). Without
-            # it the agent API is unauthenticated.
+            # in bytes; the history is kept short enough to fit
+            - name: CAPYBARA_MEMORY_LIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+            # API token (create it first, see the top of this file)
             - name: CAPYBARA_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: capybara-agent-token
                   key: token
-                  optional: true
+            - name: CAPYBARA_REQUIRE_TOKEN # do not start with an empty one
+              value: "true"
           ports:
             - name: api
               containerPort: 9876
@@ -139,6 +145,8 @@ spec:
 ---
 # Permissions needed by people running `kubectl capybara`:
 # read cluster metadata and reach the agents through the API server proxy.
+# The agents use the host network, so pods/proxy reaches every port of the
+# nodes: bind it only to people you trust with that.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

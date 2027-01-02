@@ -24,6 +24,7 @@ hub:
 # Recompile eBPF programs (needs clang and libbpf headers).
 generate:
 	cd internal/bpf && go generate ./...
+	cd bpf && sha256sum *.c *.h headers/*.h > ../internal/bpf/sources.sha256
 
 # Regenerate bpf/headers/vmlinux.h from the running kernel's BTF.
 vmlinux:
@@ -47,7 +48,11 @@ lint:
 image:
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE):$(VERSION) -t $(IMAGE):latest .
 
+# The Secret first: the agents do not start without a token.
 deploy:
+	kubectl get namespace capybara >/dev/null 2>&1 || kubectl create namespace capybara
+	kubectl -n capybara get secret capybara-agent-token >/dev/null 2>&1 || \
+		kubectl -n capybara create secret generic capybara-agent-token --from-literal=token="$$(head -c 32 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
 	kubectl apply -f deploy/kubernetes/capybara.yaml
 
 install-cli: cli

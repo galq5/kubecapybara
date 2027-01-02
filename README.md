@@ -167,10 +167,10 @@ Installed in another namespace? Pass `--agent-namespace <ns>` to the CLI.
 Or with plain manifests:
 
 ```bash
-kubectl apply -f deploy/kubernetes/capybara.yaml
+kubectl create namespace capybara
 kubectl -n capybara create secret generic capybara-agent-token \
   --from-literal=token="$(head -c 32 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
-kubectl -n capybara rollout restart ds/capybara-agent
+kubectl apply -f deploy/kubernetes/capybara.yaml
 ```
 
 **API authentication.** The agent API exposes process command lines (secret-
@@ -179,6 +179,11 @@ data, so `/v1/*` requires the token from the `capybara-agent-token` Secret in
 the `X-Capybara-Token` header (`/healthz` and `/metrics` stay open). The chart
 generates it; the CLI reads it with your own RBAC, so being allowed to `get`
 that Secret is what grants access. With `--agent URL`, pass `--agent-token`.
+An empty token is an error, not an open API: that takes `auth.enabled=false`.
+
+With Argo CD, Flux or `helm template`, where the chart cannot see the token it
+made before, create the Secret yourself and pass `auth.existingSecret=<name>`:
+otherwise every render makes a new token.
 
 The CLI (kubectl plugin): download `kubectl-capybara` from the GitHub release
 (linux/darwin, amd64/arm64), put it on your `PATH`, or `make install-cli`.
@@ -191,6 +196,14 @@ kubectl capybara doctor
 Users of the CLI need read access to pods/services/nodes/replicasets/
 deployments/endpointslices and `pods/proxy` in the agent namespace (the chart
 binds them for `rbac.viewers`; the plain manifest has the roles to bind).
+Kubernetes cannot limit `pods/proxy` to a port, and the agents use the host
+network: who has it can send GET requests to any port of the nodes. With
+`hub.enabled=true` viewers get access to the hub instead, and to nothing else
+(so no `--hub=off` for them).
+
+On a text console (the console of a VM in Proxmox, a serial line) or with a
+locale that is not UTF-8, the CLI draws with ASCII characters only. If it
+guesses wrong, pass `--ascii` or `--ascii=false`.
 
 ### VoIP (FreeSWITCH, Asterisk, Kamailio)
 
@@ -259,6 +272,7 @@ A dashboard refresh becomes one request through the API server instead of
 one per node. With the hub enabled the controller reads from it too. CLI users
 need `get` on `services/proxy` in the agent namespace (bound for
 `rbac.viewers`). Hub metrics: `capybara_hub_agents`,
+`capybara_hub_agents_missing` (nodes whose agent is not running),
 `capybara_hub_fanout_last_seconds`, `capybara_hub_cache_hits_total`,
 `capybara_hub_agent_errors_total`.
 
@@ -350,6 +364,7 @@ kubectl capybara rollout shop/payments --watch  # watch a rollout
 kubectl capybara profile payments-7f9c -d 30s --folded out.folded
 kubectl capybara netpol deploy/payments -n shop > policy.yaml
 kubectl capybara snapshot --file incident.json  # share a self-contained bundle…
+kubectl capybara snapshot -n shop               # …of one namespace (plus the names of nodes and of what it talks to)
 kubectl capybara --from-file incident.json doctor   # …and analyse it anywhere
 kubectl capybara events --type oom,signal,exec_session
 kubectl capybara doctor -o json                 # for scripts and CI
@@ -395,6 +410,23 @@ to join with `kube_pod_info` from kube-state-metrics.
   RTT is sampled at most every 100ms per socket. The scheduler collector runs on
   every context switch, which is the main cost on very busy nodes; disable it
   with `--disable sched` if needed.
+* On a 2 CPU node with 20 busy pods the agent took 0.045 CPU and 105 MiB with
+  the default values, and 0.07 CPU and about 300 MiB with HTTP/SQL, files and
+  VoIP enabled (a third of that are BPF maps).
+* The history is kept in memory: 15 minutes with 5s resolution and 6 hours of
+  one minute rollups. A quiet node needs 0.1 MiB per minute, a busy one with
+  all features about 0.4 MiB. When that does not fit into the memory limit the
+  agent forgets the oldest minutes and says so in its log. `agent.retention`,
+  `agent.fineRetention` and `agent.interval` change how much there is to keep,
+  `resources.limits.memory` how much room there is.
+* A copy is kept in `/var/lib/capybara` on the node (`persistence.hostPath`):
+  an agent that is restarted goes on with its history, crash reports and
+  events. One that is killed loses the last minute or two, and the connects
+  and DNS queries of the event list. Every minute is written once: 50 to
+  200 MiB per day.
+* Deleted pods keep their names for two hours. After a restart of the hub, or
+  without one, the names come from the cluster's events, which Kubernetes
+  keeps for an hour by default.
 * Memory and CPU throttling are measured for the pod and for each container
   against its own limits, which are what the kernel enforces; reports show the
   container that is worst off.

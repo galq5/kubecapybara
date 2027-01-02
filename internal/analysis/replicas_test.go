@@ -180,6 +180,35 @@ func TestIncidentTimeline(t *testing.T) {
 	}
 }
 
+// The pods of the good revision are deleted by the time somebody looks.
+func TestIncidentComparesWithReplacedPods(t *testing.T) {
+	now := time.Now()
+	pod := func(uid, hash string) *k8smeta.Pod {
+		return &k8smeta.Pod{UID: uid, Namespace: "shop", Name: "api-" + uid, TemplateHash: hash, Workload: "Deployment/api", Node: "n", Phase: "Running"}
+	}
+	before := &k8smeta.Meta{Pods: map[string]*k8smeta.Pod{"old": pod("old", "1")}}
+	meta := &k8smeta.Meta{Pods: map[string]*k8smeta.Pod{"new": pod("new", "2")}}
+	meta.Index()
+	meta.KeepGone(before, time.Hour)
+	var steps []*View
+	for i := 0; i < 6; i++ {
+		id, bad := "pod:old", uint64(8)
+		if i >= 4 {
+			id, bad = "pod:new", 21
+		}
+		from := now.Add(time.Duration(i-6) * time.Minute)
+		steps = append(steps, Build([]*model.Snapshot{{Node: "n", From: from, To: from.Add(time.Minute), Entities: map[string]*model.EntityStats{id: {ID: id,
+			HTTP: map[string]*model.HTTPEndpoint{"server GET /": {Role: "server", Count: 100, Status: map[string]uint64{"2xx": 100 - bad, "5xx": bad}, Lat: hist(3000, 100)}}}}}}, meta, Options{}))
+	}
+	items := Incident(steps, nil, []k8smeta.Change{{Time: now.Add(-2 * time.Minute), Kind: "scale", Namespace: "shop", Name: "Deployment/api", Text: "scaled up api-2"}})
+	for _, it := range items {
+		if it.Subject == "shop/Deployment/api" && strings.Contains(it.Text, "HTTP 5xx rate rose: 8.0% → 21%") && strings.Contains(it.Cause, "scaled up api-2") {
+			return
+		}
+	}
+	t.Errorf("the errors of the new revision are missing: %+v", items)
+}
+
 func TestProfileDiff(t *testing.T) {
 	before := &model.Profile{Samples: 100, Stacks: []model.Stack{
 		{Comm: "app", Frames: []string{"app", "main", "handle", "json.Marshal"}, Count: 20},

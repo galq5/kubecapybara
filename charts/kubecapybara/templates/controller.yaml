@@ -1,14 +1,17 @@
 {{- if .Values.controller.enabled }}
 {{- $fullname := include "capybara.fullname" . }}
 {{- $c := .Values.controller }}
+{{- if include "capybara.createsServiceAccount" $c }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ $fullname }}-controller
+  name: {{ include "capybara.controllerServiceAccountName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "capybara.labels" . | nindent 4 }}
 ---
+{{- end }}
+{{- if .Values.rbac.create }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -44,7 +47,7 @@ roleRef:
   name: {{ $fullname }}-controller
 subjects:
   - kind: ServiceAccount
-    name: {{ $fullname }}-controller
+    name: {{ include "capybara.controllerServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
 # Reaching the agents through the API server pod proxy.
@@ -59,13 +62,15 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
+  {{- if not .Values.hub.enabled }}
   - apiGroups: [""]
     resources: ["pods/proxy"]
     verbs: ["get"]
+  {{- end }}
   {{- if .Values.auth.enabled }}
   - apiGroups: [""]
     resources: ["secrets"]
-    resourceNames: [{{ .Values.auth.secretName | quote }}]
+    resourceNames: [{{ include "capybara.tokenSecret" . | quote }}]
     verbs: ["get"]
   {{- end }}
 ---
@@ -82,10 +87,11 @@ roleRef:
   name: {{ $fullname }}-controller
 subjects:
   - kind: ServiceAccount
-    name: {{ $fullname }}-controller
+    name: {{ include "capybara.controllerServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
-{{- if $c.slos }}
 ---
+{{- end }}
+{{- if $c.slos }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -96,10 +102,10 @@ metadata:
 data:
   slos.yaml: |
     {{- dict "slos" $c.slos | toYaml | nindent 4 }}
+---
 {{- end }}
 {{- $doctor := or $c.doctor.mute $c.doctor.thresholds }}
 {{- if $doctor }}
----
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -110,9 +116,9 @@ metadata:
 data:
   doctor.yaml: |
     {{- $c.doctor | toYaml | nindent 4 }}
+---
 {{- end }}
 {{- if and (not $c.notifications.existingSecret) (or $c.notifications.webhookURL $c.notifications.slackWebhookURL) }}
----
 apiVersion: v1
 kind: Secret
 metadata:
@@ -128,8 +134,8 @@ stringData:
   {{- with $c.notifications.slackWebhookURL }}
   slack-webhook-url: {{ . | quote }}
   {{- end }}
-{{- end }}
 ---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -154,12 +160,16 @@ spec:
         {{- include "capybara.labels" . | nindent 8 }}
         app.kubernetes.io/name: capybara-controller
         app.kubernetes.io/instance: {{ .Release.Name }}
-      {{- if or $c.slos $doctor }}
       annotations:
         checksum/config: {{ dict "slos" $c.slos "doctor" $c.doctor | toYaml | sha256sum }}
-      {{- end }}
+        {{- /* read from the environment at start, so a change needs a restart */}}
+        {{- $hooks := dict "urls" $c.notifications }}
+        {{- with $c.notifications.existingSecret }}
+        {{- $_ := set $hooks "secret" (get (lookup "v1" "Secret" $.Release.Namespace .) "data") }}
+        {{- end }}
+        checksum/notifications: {{ $hooks | toYaml | sha256sum | trunc 8 | quote }}
     spec:
-      serviceAccountName: {{ $fullname }}-controller
+      serviceAccountName: {{ include "capybara.controllerServiceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -196,12 +206,12 @@ spec:
             - --agent-port={{ .Values.agent.port }}
             - --cluster-domain={{ .Values.agent.clusterDomain }}
             {{- if .Values.auth.enabled }}
-            - --agent-token-secret={{ .Values.auth.secretName }}
+            - --agent-token-secret={{ include "capybara.tokenSecret" . }}
             {{- else }}
             - --agent-token-secret=
             {{- end }}
             {{- with $c.clusterName }}
-            - --cluster-name={{ . }}
+            - {{ printf "--cluster-name=%v" . | quote }}
             {{- end }}
             {{- if .Values.hub.enabled }}
             - --hub=http://{{ $fullname }}-hub.{{ .Release.Namespace }}.svc.{{ .Values.agent.clusterDomain }}.:{{ .Values.hub.port }}
@@ -213,7 +223,7 @@ spec:
             - --doctor-config=/etc/capybara-doctor/doctor.yaml
             {{- end }}
             {{- range $c.extraArgs }}
-            - {{ . }}
+            - {{ . | quote }}
             {{- end }}
           {{- $secret := default (printf "%s-notifications" $fullname) $c.notifications.existingSecret }}
           {{- $hasNotify := or $c.notifications.existingSecret $c.notifications.webhookURL $c.notifications.slackWebhookURL }}

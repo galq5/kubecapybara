@@ -38,8 +38,8 @@ make generate    # needs clang and the libbpf headers (libbpf-dev)
 make test-bpf    # as root: verifier check in the running kernel + live tests
 ```
 
-Commit the regenerated `internal/bpf/*_bpfel.go` and `.o` files together with
-the C change. Keep these properties:
+Commit the regenerated `internal/bpf/*_bpfel.go`, `.o` files and
+`sources.sha256` together with the C change. Keep these properties:
 
 * Aggregate in kernel maps; send ring buffer events only for rare things
   (process lifecycle, listens, DNS and SIP packets), never per packet or per

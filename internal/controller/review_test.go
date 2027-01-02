@@ -112,7 +112,7 @@ func TestPartialFailureStillDeletesExpiredFindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	*now = now.Add(c.cfg.KeepResolved + time.Minute)
-	if err := c.reconcile(ctx, nil, false); err != nil {
+	if err := c.reconcile(ctx, nil, gap{all: true}); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(list(t, c)); n != 0 {

@@ -31,7 +31,7 @@ type Message struct {
 type SDP struct {
 	Addr      string // c= connection address
 	AudioPort int
-	Codecs    map[int]Codec // payload type -> codec (rtpmap and static types)
+	Codecs    map[int]Codec // payload type -> codec (rtpmap of all media, static types)
 }
 
 // Codec is an RTP payload format.
@@ -59,7 +59,10 @@ var ErrNotSIP = errors.New("not a SIP message")
 
 // Parse parses one SIP message.
 func Parse(b []byte) (*Message, error) {
-	head, body, _ := bytes.Cut(b, []byte("\r\n\r\n"))
+	head, body, ok := bytes.Cut(b, []byte("\r\n\r\n"))
+	if !ok { // the last line is cut
+		head = head[:max(bytes.LastIndex(head, []byte("\r\n")), 0)]
+	}
 	lines := strings.Split(string(head), "\r\n")
 	if len(lines) == 0 {
 		return nil, ErrNotSIP
@@ -79,7 +82,7 @@ func Parse(b []byte) (*Message, error) {
 	default:
 		return nil, ErrNotSIP
 	}
-	ctype := ""
+	ctype, numbered := "", false
 	for _, l := range lines[1:] {
 		name, val, ok := strings.Cut(l, ":")
 		if !ok {
@@ -96,8 +99,11 @@ func Parse(b []byte) (*Message, error) {
 		case "cseq":
 			f := strings.Fields(val)
 			if len(f) == 2 {
-				n, _ := strconv.ParseUint(f[0], 10, 32)
-				m.CSeq = uint32(n)
+				n, err := strconv.ParseUint(f[0], 10, 32)
+				if err != nil {
+					return nil, ErrNotSIP
+				}
+				m.CSeq, numbered = uint32(n), true
 				if !m.Request {
 					m.Method = f[1]
 				}
@@ -114,7 +120,8 @@ func Parse(b []byte) (*Message, error) {
 			ctype = strings.ToLower(val)
 		}
 	}
-	if m.CallID == "" || m.Method == "" {
+	// without these nobody can tell which reply belongs to which request
+	if m.CallID == "" || m.Method == "" || !numbered {
 		return nil, ErrNotSIP
 	}
 	if strings.HasPrefix(ctype, "application/sdp") && len(body) > 0 {
@@ -162,9 +169,6 @@ func ParseSDP(b []byte) *SDP {
 				}
 			}
 		case 'a':
-			if !inAudio {
-				continue
-			}
 			if rest, ok := strings.CutPrefix(v, "rtpmap:"); ok {
 				ptS, enc, _ := strings.Cut(rest, " ")
 				pt, err := strconv.Atoi(ptS)

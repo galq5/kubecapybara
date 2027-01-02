@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -124,14 +125,14 @@ func TestTerminationIsNotACrash(t *testing.T) {
 
 func TestListenRefcountAndPrune(t *testing.T) {
 	r := NewRecorder()
-	r.Listen(model.Listen{Entity: "pod:a", Port: 80})
-	r.Listen(model.Listen{Entity: "pod:a", Port: 80}) // v4 + v6 listener
-	r.Listen(model.Listen{Entity: "pod:b", Port: 90})
-	r.Unlisten("pod:a", 80)
+	r.Listen(model.Listen{Entity: "pod:a", Port: 80}, 0)
+	r.Listen(model.Listen{Entity: "pod:a", Port: 80}, 0) // v4 + v6 listener
+	r.Listen(model.Listen{Entity: "pod:b", Port: 90}, 0)
+	r.Unlisten("pod:a", 80, 0)
 	if len(r.Listens()) != 2 {
 		t.Fatalf("one of two sockets closed: %+v", r.Listens())
 	}
-	r.Unlisten("pod:a", 80)
+	r.Unlisten("pod:a", 80, 0)
 	if len(r.Listens()) != 1 {
 		t.Fatalf("both sockets closed: %+v", r.Listens())
 	}
@@ -241,6 +242,25 @@ func TestMoreProtocols(t *testing.T) {
 	if s := ParseDBRequest(protoKafka, kafka); s != "Produce client=orders" {
 		t.Errorf("kafka: %q", s)
 	}
+	// replies of a broker are written by it too, and start like a Produce request
+	for _, reply := range [][]byte{
+		{0, 0, 0, 30, 0, 0, 0, 9, 0, 0, 0, 42, 0, 2, 0x08, 'b', 0, 0, 0, 0}, // "client" is not text
+		{0, 0, 0, 30, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},       // no client
+		{0, 0, 0, 30, 0, 0, 0, 9, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0},
+	} {
+		if s := ParseDBRequest(protoKafka, reply); s != "" {
+			t.Errorf("kafka reply taken for the request %q", s)
+		}
+	}
+	// more bytes than the tracer keeps of a request
+	long := append([]byte{0, 0, 1, 30, 0, 3, 0, 9, 0, 0, 0, 1, 0, 120}, bytes.Repeat([]byte{'x'}, 82)...)
+	if s := ParseDBRequest(protoKafka, long); s != "Metadata client="+strings.Repeat("x", 82) {
+		t.Errorf("kafka with a long client id: %q", s)
+	}
+	// other requests do come without a client id
+	if s := ParseDBRequest(protoKafka, []byte{0, 0, 0, 30, 0, 3, 0, 9, 0, 0, 0, 1, 0xff, 0xff, 0, 0}); s != "Metadata" {
+		t.Errorf("kafka without client id: %q", s)
+	}
 	// OP_MSG: header, flags, kind 0, doc{ find: "orders" }
 	doc := []byte{0, 0, 0, 0, 0x02, 'f', 'i', 'n', 'd', 0, 7, 0, 0, 0, 'o', 'r', 'd', 'e', 'r', 's', 0}
 	mongo := append(make([]byte, 20), 0)
@@ -278,7 +298,7 @@ func TestStatePersistence(t *testing.T) {
 		a.store.Add(w)
 	}
 	a.rec.Crash("pod:x", "SIGSEGV", now.Add(-time.Minute))
-	if err := a.SaveState(); err != nil {
+	if err := a.SaveState(true); err != nil {
 		t.Fatal(err)
 	}
 	b := mk()
@@ -302,5 +322,72 @@ func TestDropUnsupportedError(t *testing.T) {
 	}
 	if dropUnsupported(errors.New("permission denied: locked memory")) {
 		t.Fatal("unrelated error classified as unsupported")
+	}
+}
+
+// TestSecretsInArguments: what an argument or a statement is called differs
+// from tool to tool.
+func TestSecretsInArguments(t *testing.T) {
+	for in, want := range map[string]string{
+		`redis-server --requirepass s3cret --masterauth s3cret`: `redis-server --requirepass *** --masterauth ***`,
+		`redis-cli config set requirepass s3cret`:               `redis-cli config set requirepass ***`,
+		`app --pass s3cret --db-pass=s3cret -v`:                 `app --pass *** --db-pass=*** -v`,
+		`env DB_PASS=s3cret REDIS_PASS="s3 cret" app`:           `env DB_PASS=*** REDIS_PASS=*** app`,
+		`sh -c mysql -uroot -p's3 cret' shop`:                   `sh -c mysql -uroot -p*** shop`,
+		`mysql -e CREATE USER a IDENTIFIED BY 's3cret'`:         `mysql -e CREATE USER a IDENTIFIED BY ***`,
+		`mysql -e SET PASSWORD FOR 'a'@'%' = 's3cret'`:          `mysql -e SET PASSWORD FOR 'a'@'%' = ***`,
+		`psql -c ALTER ROLE a WITH PASSWORD 's3cret'`:           `psql -c ALTER ROLE a WITH PASSWORD ***`,
+		// not secrets
+		`tool --passive --compass n`: `tool --passive --compass n`,
+		`grep password /etc/passwd`:  `grep password /etc/passwd`,
+	} {
+		if got := RedactArgs(in); got != want {
+			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
+// TestStatementsCarryNoValues: a comment, an identifier and a string can each
+// contain what starts one of the others.
+func TestStatementsCarryNoValues(t *testing.T) {
+	for in, want := range map[string]string{
+		`/* it's */ SELECT * FROM t WHERE n='hunter2'`:         `SELECT * FROM t WHERE n=?`,
+		"SELECT a -- it's\n FROM t WHERE n='hunter2'":          `SELECT a FROM t WHERE n=?`,
+		`SELECT $tag$hunter2 $$ it's$tag$, $1, $2 FROM t`:      `SELECT ?, $?, $? FROM t`,
+		`SELECT $$hunter2$$, 'x -- y', E'a\'hunter2' FROM t`:   `SELECT ?, ?, ? FROM t`,
+		`SELECT "it's" FROM "a""b" WHERE n='hunter2'`:          `SELECT "it's" FROM "a""b" WHERE n=?`,
+		`SELECT * FROM t WHERE n='/*' AND m='hunter2' /* hunt`: `SELECT * FROM t WHERE n=? AND m=?`,
+		`SELECT name' hunter2`:                                 `SELECT name?`,
+	} {
+		if got := NormalizeSQL(in); got != want {
+			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{
+		`/* it's */ SELECT * FROM t WHERE n="hunter2"`:  `SELECT * FROM t WHERE n=?`,
+		"SELECT `it's` FROM t WHERE n='hunter2' # it's": "SELECT `it's` FROM t WHERE n=?",
+		`SELECT 5--3, 'a\'hunter2' -- it's`:             `SELECT ?--?, ?`,
+		`/*!40101 SET NAMES utf8 */`:                    `SET NAMES utf8`,
+		`SELECT $a$, 'hunter2', '$a$'`:                  `SELECT $a$, ?, ?`,
+	} {
+		if got := NormalizeMySQL(in); got != want {
+			t.Errorf("MySQL: %s\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
+// TestMySQLQueryAttributes: clients of MySQL 8 send them before the statement.
+func TestMySQLQueryAttributes(t *testing.T) {
+	packet := func(body string) []byte {
+		return append([]byte{byte(len(body) + 1), 0, 0, 0, 3}, body...)
+	}
+	for body, want := range map[string]string{
+		"\x00\x01SELECT 1":                     "SELECT ?",
+		"SELECT 1":                             "SELECT ?",
+		"\x01\x01\x00\x01\xfe\x00\x01kvSELECT": "(query with attributes)",
+	} {
+		if got := ParseDBRequest(protoMySQL, packet(body)); got != want {
+			t.Errorf("%q: %q, want %q", body, got, want)
+		}
 	}
 }

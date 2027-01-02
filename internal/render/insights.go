@@ -129,8 +129,8 @@ func mibOrDash(b int64) string {
 }
 
 // OOMRisks prints pods projected to reach their memory limit.
-func OOMRisks(w io.Writer, st Style, v *analysis.View) {
-	risks := analysis.OOMRisks(v)
+func OOMRisks(w io.Writer, st Style, v *analysis.View, f Filter) {
+	risks := FilterOOMRisks(v, f)
 	if len(risks) == 0 {
 		Note(w, st, "no pod is trending towards its memory limit")
 		return
@@ -161,7 +161,7 @@ func Denials(w io.Writer, st Style, v *analysis.View, f Filter) {
 		if !f.match(d.Src.Display(), d.Dst.Display()) {
 			continue
 		}
-		t.AddRow(d.Src.Display(), d.Dst.Display(), fmt.Sprintf("%d/%s", d.Port, d.Proto), fmt.Sprint(d.Count), d.Reason)
+		t.AddRow(d.Src.Display(), d.Dst.Display(), model.PortLabel(d.Port)+"/"+d.Proto, fmt.Sprint(d.Count), d.Reason)
 	}
 	t.Render(w, st)
 }
@@ -173,31 +173,24 @@ func NodeHeatmap(w io.Writer, st Style, v *analysis.View) {
 		return
 	}
 	slow := m.SlowNodes()
-	nameW := 6
-	for _, n := range m.Nodes {
-		nameW = max(nameW, len(n))
+	const cell = 9
+	labels := make([]string, len(m.Nodes))
+	labelW := len("RTT p50")
+	for i, n := range m.Nodes {
+		labels[i] = fmt.Sprintf("[%d] %s", i+1, truncate(n, 24))
+		labelW = max(labelW, visibleWidth(labels[i]))
 	}
-	if nameW > 24 {
-		nameW = 24
-	}
-	cell := 9
-	short := func(s string) string {
-		if len(s) > nameW {
-			return s[:nameW-1] + "…"
-		}
-		return s
-	}
-	fmt.Fprintf(w, "%-*s", nameW+2, "RTT p50")
+	fmt.Fprintf(w, "%-*s", labelW, "RTT p50")
 	for i := range m.Nodes {
 		fmt.Fprintf(w, "%*s", cell, fmt.Sprintf("[%d]", i+1))
 	}
 	fmt.Fprintln(w)
 	for i, a := range m.Nodes {
-		label := fmt.Sprintf("[%d] %s", i+1, short(a))
+		label := labels[i]
 		if _, ok := slow[a]; ok {
 			label = st.Crit(label)
 		}
-		fmt.Fprintf(w, "%s%s", label, strings.Repeat(" ", max(1, nameW+6-len(fmt.Sprintf("[%d] %s", i+1, short(a))))))
+		fmt.Fprint(w, label+strings.Repeat(" ", labelW-visibleWidth(labels[i])))
 		for _, b := range m.Nodes {
 			h := m.Cell(a, b)
 			txt := "·"
@@ -234,14 +227,14 @@ func Services(w io.Writer, st Style, v *analysis.View, f Filter) {
 		if sb.ByBytes {
 			unit = "bytes (few new connections: long-lived)"
 		}
-		head := fmt.Sprintf("svc/%s  %d backends  imbalance ×%.1f  by %s", sb.Service, len(sb.Backends), sb.Imbalance, unit)
+		head := fmt.Sprintf("svc/%s  %d backends  imbalance ×%.1f  by %s", sb.Service, sb.Ready, sb.Imbalance, unit)
 		if sb.Imbalance >= 2 {
 			head = st.Warn(head)
 		} else {
 			head = st.Title(head)
 		}
 		fmt.Fprintln(w, head)
-		fair := 1 / float64(len(sb.Backends))
+		fair := 1 / float64(sb.Ready)
 		for _, b := range sb.Backends {
 			ready := ""
 			if !b.Ready {
@@ -416,7 +409,10 @@ func SLOs(w io.Writer, st Style, statuses []analysis.SLOStatus) {
 				burn = st.OK(burn)
 			}
 			if s.Burn() > 0 {
-				gone = (time.Duration(float64(30*24*time.Hour) / s.Burn())).Round(time.Hour).String()
+				gone = ">1y" // a duration holds no more than 292 years
+				if left := 30 / s.Burn(); left < 365 {
+					gone = time.Duration(left * float64(24*time.Hour)).Round(time.Hour).String()
+				}
 			}
 		}
 		if s.HasBase {
@@ -430,7 +426,7 @@ func SLOs(w io.Writer, st Style, statuses []analysis.SLOStatus) {
 
 // Pools prints connection pools per client workload and dependency.
 func Pools(w io.Writer, st Style, v *analysis.View, base *analysis.View, f Filter) {
-	pools := analysis.Pools(v, base)
+	pools := FilterPools(analysis.Pools(v, base), f)
 	if len(pools) == 0 {
 		Note(w, st, "no client connections observed")
 		return
@@ -438,9 +434,6 @@ func Pools(w io.Writer, st Style, v *analysis.View, base *analysis.View, f Filte
 	t := &Table{Headers: []string{"CLIENT", "DEPENDENCY", "PORT", "PODS", "OPEN", "IDLE", "PER POD", "NEW CONN/s", "BASELINE/s"},
 		Right: map[int]bool{2: true, 3: true, 4: true, 5: true, 6: true, 7: true, 8: true}, MaxCol: 48}
 	for _, p := range pools {
-		if !f.match(p.Client, p.Server) || (f.Namespace != "" && !strings.HasPrefix(p.Client, f.Namespace+"/")) {
-			continue
-		}
 		idle := fmt.Sprint(p.Idle)
 		if p.Idle >= 50*uint64(max(p.Pods, 1)) {
 			idle = st.Warn(idle)
@@ -501,17 +494,15 @@ func ProfileDiff(w io.Writer, st Style, before, now *model.Profile, beforeName, 
 		t.AddRow(analysis.Pct(d.Before), analysis.Pct(d.Now), change, analysis.Pct(d.TotalBefore), analysis.Pct(d.TotalNow), d.Name)
 	}
 	t.Render(w, st)
+	if n := min(before.Samples, now.Samples); n < 200 {
+		Note(w, st, fmt.Sprintf("only %d samples: the pods hardly used the CPU, so small changes mean nothing. Profile for longer with --duration", n))
+	}
 	Note(w, st, "shares of CPU samples; pp = percentage points. Java/Node frames need a perf map (/tmp/perf-<pid>.map) to show method names")
 }
 
 // ControlPlane prints control plane component health.
 func ControlPlane(w io.Writer, st Style, v *analysis.View, f Filter) {
-	var cs []analysis.ControlPlaneComponent
-	for _, c := range analysis.ControlPlane(v) {
-		if f.match(c.Role, c.Endpoint.Display(), c.Endpoint.Node) {
-			cs = append(cs, c)
-		}
-	}
+	cs := FilterControlPlane(v, f)
 	if len(cs) == 0 {
 		Note(w, st, "no control plane pods observed (managed control planes run outside the cluster; CoreDNS is shown when present)")
 		return
@@ -550,13 +541,7 @@ func Counters(w io.Writer, st Style, c *model.Counters) {
 
 // CostByGroup prints monthly cost per namespace or team.
 func CostByGroup(w io.Writer, st Style, groups []analysis.GroupCost, by string, f Filter) {
-	shown := groups[:0:0]
-	for _, g := range groups {
-		if f.match(g.Group) && (f.Namespace == "" || by != "namespace" || g.Group == f.Namespace) {
-			shown = append(shown, g)
-		}
-	}
-	groups = shown
+	groups = FilterGroupCosts(groups, by, f)
 	if len(groups) == 0 {
 		Note(w, st, "no pods with Kubernetes metadata in this window")
 		return

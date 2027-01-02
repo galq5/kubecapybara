@@ -22,25 +22,25 @@ type VoipRtpKey struct {
 }
 
 type VoipRtpVal struct {
-	_           structs.HostLayout
-	Packets     uint64
-	Bytes       uint64
-	Ooo         uint64
-	Resets      uint64
-	LastArrival uint64
-	JitterNs    uint64
-	JitterMaxNs uint64
-	LastSeen    uint64
-	Cycles      uint32
-	BaseSeq     uint32
-	LastRtpTs   uint32
-	MaxSeq      uint16
-	Lport       uint16
-	Rport       uint16
-	Pt          uint8
-	Init        uint8
-	Raddr       [16]uint8
-	_           [4]byte
+	_              structs.HostLayout
+	Packets        uint64
+	Bytes          uint64
+	Ooo            uint64
+	Resets         uint64
+	LastArrival    uint64
+	JitterNs       uint64
+	JitterMaxNs    uint64
+	LastSeen       uint64
+	Cycles         uint32
+	BaseSeq        uint32
+	LastRtpTs      uint32
+	JitterInterval uint32
+	MaxSeq         uint16
+	Lport          uint16
+	Rport          uint16
+	Pt             uint8
+	Init           uint8
+	Raddr          [16]uint8
 }
 
 type VoipSipEvent struct {
@@ -67,6 +67,7 @@ const (
 	VoipProgVoipEgress    = "voip_egress"
 	VoipProgVoipIngress   = "voip_ingress"
 	VoipVarRtpHi          = "rtp_hi"
+	VoipVarRtpInterval    = "rtp_interval"
 	VoipVarRtpLo          = "rtp_lo"
 	VoipVarSipPorts       = "sip_ports"
 	VoipVarUnusedRtpKey   = "unused_rtp_key"
@@ -134,6 +135,7 @@ type VoipMapSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type VoipVariableSpecs struct {
 	RtpHi          *ebpf.VariableSpec `ebpf:"rtp_hi"`
+	RtpInterval    *ebpf.VariableSpec `ebpf:"rtp_interval"`
 	RtpLo          *ebpf.VariableSpec `ebpf:"rtp_lo"`
 	SipPorts       *ebpf.VariableSpec `ebpf:"sip_ports"`
 	UnusedRtpKey   *ebpf.VariableSpec `ebpf:"unused_rtp_key"`
@@ -179,6 +181,7 @@ func (m *VoipMaps) Close() error {
 // It can be passed to LoadVoipObjects or ebpf.CollectionSpec.LoadAndAssign.
 type VoipVariables struct {
 	RtpHi          *ebpf.Variable `ebpf:"rtp_hi"`
+	RtpInterval    *ebpf.Variable `ebpf:"rtp_interval"`
 	RtpLo          *ebpf.Variable `ebpf:"rtp_lo"`
 	SipPorts       *ebpf.Variable `ebpf:"sip_ports"`
 	UnusedRtpKey   *ebpf.Variable `ebpf:"unused_rtp_key"`

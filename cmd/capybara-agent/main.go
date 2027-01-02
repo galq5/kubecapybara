@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,7 +24,7 @@ func main() {
 	var (
 		cfg     agent.Config
 		disable string
-		debug   bool
+		verbose bool
 		showVer bool
 	)
 	hostname, _ := os.Hostname()
@@ -47,7 +48,7 @@ func main() {
 	flag.StringVar(&cfg.StateDir, "state-dir", "", "directory to persist history and crash reports across restarts (e.g. /var/lib/capybara)")
 	var tokenFile string
 	flag.StringVar(&tokenFile, "token-file", "", "file with the API token (default: $CAPYBARA_TOKEN); empty disables API authentication")
-	flag.BoolVar(&debug, "debug", false, "debug logging")
+	flag.BoolVar(&verbose, "debug", false, "debug logging")
 	flag.BoolVar(&showVer, "version", false, "print version and exit")
 	flag.Parse()
 
@@ -56,11 +57,19 @@ func main() {
 		return
 	}
 	level := slog.LevelInfo
-	if debug {
+	if verbose {
 		level = slog.LevelDebug
 	}
 	cfg.Log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	cfg.Version = version
+	if n := heapLimit(os.Getenv("GOMEMLIMIT"), os.Getenv("CAPYBARA_MEMORY_LIMIT")); n > 0 {
+		debug.SetMemoryLimit(n)
+	}
+	// Most of the heap is history that stays. By default Go lets as much
+	// garbage pile up as there is of it; half of that costs little CPU.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 	cfg.Token = strings.TrimSpace(os.Getenv("CAPYBARA_TOKEN"))
 	if tokenFile != "" {
 		b, err := os.ReadFile(tokenFile)
@@ -69,6 +78,11 @@ func main() {
 			os.Exit(1)
 		}
 		cfg.Token = strings.TrimSpace(string(b))
+	}
+	// the chart sets this: an empty Secret must not open the API to everybody
+	if cfg.Token == "" && os.Getenv("CAPYBARA_REQUIRE_TOKEN") == "true" {
+		cfg.Log.Error("the API token is empty: put one into the Secret, or turn authentication off (auth.enabled=false)")
+		os.Exit(1)
 	}
 	if err := parseVoIPPorts(&cfg, sipPorts, rtpPorts); err != nil {
 		cfg.Log.Error("voip ports", "err", err)
@@ -92,6 +106,20 @@ func main() {
 		cfg.Log.Error("agent stopped", "err", err)
 		os.Exit(1)
 	}
+}
+
+// heapLimit is the size at which the garbage collector starts to work harder,
+// so that garbage alone does not reach the memory limit of the container. The
+// rest of the limit is for the BPF maps, which count towards it as well: about
+// 100 MiB with all features, however small the limit is. Go reads its own
+// GOMEMLIMIT: 0 leaves that alone.
+func heapLimit(goMemLimit, containerLimit string) int64 {
+	n, err := strconv.ParseInt(containerLimit, 10, 64)
+	if goMemLimit != "" || err != nil || n <= 0 {
+		return 0
+	}
+	const maps = 128 << 20
+	return max(n-max(n/10*3, maps), n/4)
 }
 
 func envOr(k, def string) string {

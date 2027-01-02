@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -477,4 +479,153 @@ func TestSocketOwnerComms(t *testing.T) {
 	if got := socketOwnerComms(root)[9876]; got != "myserver" {
 		t.Fatalf("owner = %q", got)
 	}
+}
+
+// A lost query is sent again from the same socket: the application has waited
+// since the first one.
+func TestDNSRepeatedQuery(t *testing.T) {
+	c := testDNSCollector(t)
+	q := func(sec float64, name string) *dnsparse.Message {
+		c.handle(dnsEvent(sec, true), &dnsparse.Message{ID: 7, Name: name, Type: "A"})
+		return &dnsparse.Message{ID: 7, Name: name, Type: "A", Response: true, RCode: "NOERROR"}
+	}
+	r := q(1, "db.shop")
+	q(3.5, "db.shop")
+	c.handle(dnsEvent(3.501, false), r)
+	st := c.cur.Entity(c.a.resolver.Entity(0)).DNS
+	if st.Resent != 1 || st.Responses != 1 || st.Lat.P99() < 2e6 {
+		t.Errorf("%+v, want one reply after 2.5s", st)
+	}
+	// another name is another query, even if it has the same number
+	q(10, "a.shop")
+	c.handle(dnsEvent(12.001, false), q(12, "b.shop"))
+	if st.Resent != 1 || st.Lat.Sum > 3e6 {
+		t.Errorf("%+v, want a reply after 1ms", st)
+	}
+}
+
+func dnsEvent(sec float64, query bool) *bpf.DnsDnsEvent {
+	ev := &bpf.DnsDnsEvent{Ts: uint64(sec * 1e9), Sport: 4000, Dport: 53, Egress: 1}
+	ev.Saddr[15], ev.Daddr[15] = 1, 2
+	if !query {
+		ev.Saddr, ev.Daddr, ev.Sport, ev.Dport, ev.Egress = ev.Daddr, ev.Saddr, ev.Dport, ev.Sport, 0
+	}
+	return ev
+}
+
+// The node sets its clock after the agent was started.
+func TestClockFollowsTheNode(t *testing.T) {
+	c, now := newClock(), time.Now()
+	mono := monoNow()
+	c.sync(now.Add(2 * time.Minute))
+	if d := c.wall(mono).Sub(now); d < 119*time.Second || d > 121*time.Second {
+		t.Errorf("an event now is %s off after the clock was set 2 minutes ahead", d)
+	}
+}
+
+// A socket that starts to listen while the existing ones are looked for is
+// found by both, and one that is closed meanwhile was still there.
+func TestListenersFoundTwice(t *testing.T) {
+	r := NewRecorder()
+	l := model.Listen{Entity: "pod:a", Port: 80}
+	r.trackClosed(true)
+	r.Listen(l, 1) // by its event
+	r.Listen(l, 1) // by the scan
+	r.Listen(l, 2) // SO_REUSEPORT
+	r.Unlisten("pod:a", 80, 1)
+	if len(r.Listens()) != 1 {
+		t.Fatal("one socket is left")
+	}
+	r.Unlisten("pod:a", 80, 2)
+	r.Listen(l, 2) // the scan is late
+	r.trackClosed(false)
+	if x := r.Listens(); len(x) != 0 {
+		t.Fatalf("closed: %+v", x)
+	}
+	// an old kernel does not tell which one was closed
+	r.Listen(l, 3)
+	r.Unlisten("pod:a", 80, 0)
+	if x := r.Listens(); len(x) != 0 {
+		t.Fatalf("closed: %+v", x)
+	}
+}
+
+// The end of a pod's interface on the node is no network card, whatever the
+// network plugin calls it.
+func TestNICs(t *testing.T) {
+	dir := t.TempDir()
+	for _, n := range []string{"lo", "ens5", "eni1a2b3c", "gke0f9", "veth12"} {
+		if err := os.MkdirAll(filepath.Join(dir, n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// as in a node that is a container: nothing but names
+	if got := nics(dir); !slices.Equal(got, []string{"eni1a2b3c", "ens5", "gke0f9"}) {
+		t.Errorf("without devices: %v", got)
+	}
+	if err := os.Symlink("../0000:00:05.0", filepath.Join(dir, "ens5", "device")); err != nil {
+		t.Fatal(err)
+	}
+	if got := nics(dir); !slices.Equal(got, []string{"ens5"}) {
+		t.Errorf("with a device: %v", got)
+	}
+}
+
+// What the capture leaves of an ID at the end of a long path is no route.
+func TestRouteOfALongPath(t *testing.T) {
+	long := "GET /api/v2/organisations/acme/projects/website/environments/production/x/"
+	for in, want := range map[string]string{
+		long + "550e8400-e29b-41d4":                         "/api/v2/organisations/acme/projects/website/environments/production/x/…",
+		long + "550e8400-e29b-41d4\x00\x00":                 "/api/v2/organisations/acme/projects/website/environments/production/x/…",
+		"GET /users/17?q=" + long:                           "/users/17",
+		"GET /users/17 HTT":                                 "/users/17",
+		"GET /users/17 HTTP/1.1\r\nHost: a\r\n\r\n\x00\x00": "/users/17",
+		"GET /users/17\r\n":                                 "/users/17",
+	} {
+		if _, got, ok := ParseRequestLine([]byte(in)); !ok || got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestForgottenWarnings(t *testing.T) {
+	c := &httpCollector{cur: NewWindow(time.Now(), time.Now()), lastWarn: map[string]time.Time{"pod:old": time.Now().Add(-time.Minute), "pod:new": time.Now()}}
+	c.Collect(NewWindow(time.Now(), time.Now()))
+	if len(c.lastWarn) != 1 || c.lastWarn["pod:new"].IsZero() {
+		t.Errorf("left: %v", c.lastWarn)
+	}
+}
+
+// An agent that is killed while it saves leaves a part of a file behind.
+func TestUnfinishedStateFilesAreRemoved(t *testing.T) {
+	a := stateAgent(t.TempDir())
+	part := filepath.Join(a.cfg.StateDir, "state-123.tmp")
+	if err := os.WriteFile(part, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.LoadState(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(part); !os.IsNotExist(err) {
+		t.Errorf("still there: %v", err)
+	}
+}
+
+// Whoever sees the number of a crash report finds the report.
+func TestCrashRevision(t *testing.T) {
+	r := NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < maxCrashes; i++ {
+			r.Crash(fmt.Sprint("pod:", i), "exit 1", time.Now())
+		}
+	}()
+	for rev := 0; rev < maxCrashes; {
+		rev = r.CrashRev()
+		if n := len(r.Crashes(time.Time{}, time.Now().Add(time.Hour))); n < rev {
+			t.Fatalf("%d reports at revision %d", n, rev)
+		}
+	}
+	<-done
 }

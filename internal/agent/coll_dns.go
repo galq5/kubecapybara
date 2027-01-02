@@ -40,7 +40,8 @@ type dnsKey struct {
 }
 
 type dnsPending struct {
-	ts     uint64
+	ts     uint64 // when it was sent first: the application waits since then
+	last   uint64 // when it was sent last
 	entity string
 	name   string
 	qtype  string
@@ -73,12 +74,19 @@ func newDNSTable() *dnsTable {
 	return &dnsTable{byKey: map[dnsKey]dnsPending{}, byLoose: map[dnsLoose][]dnsKey{}}
 }
 
-func (t *dnsTable) put(k dnsKey, p dnsPending) {
-	if _, ok := t.byKey[k]; !ok {
+// put adds a query and reports whether it is a repetition of one that got no
+// reply yet: resolvers send the same one again from the same socket.
+func (t *dnsTable) put(k dnsKey, p dnsPending) (again bool) {
+	p.last = p.ts
+	first, ok := t.byKey[k]
+	if !ok {
 		l := k.loose()
 		t.byLoose[l] = append(t.byLoose[l], k)
+	} else if again = first.name == p.name && first.qtype == p.qtype; again {
+		p.ts = min(p.ts, first.ts)
 	}
 	t.byKey[k] = p
+	return again
 }
 
 func (t *dnsTable) take(k dnsKey) (dnsPending, bool) {
@@ -186,13 +194,17 @@ func (c *dnsCollector) handle(ev *bpf.DnsDnsEvent, msg *dnsparse.Message) {
 		p := dnsPending{ts: ev.Ts, entity: entity, name: msg.Name, qtype: msg.Type}
 		key := dnsKey{src, dst, ev.Sport, ev.Dport, msg.ID, ev.Cgroup}
 		if egress {
-			c.clients.put(key, p)
 			st := c.client(entity)
+			if c.clients.put(key, p) {
+				st.Resent++
+			}
 			st.Queries++
 			st.Name(msg.Name).Count++
 		} else {
-			c.servers.put(key, p)
 			st := c.server(entity)
+			if c.servers.put(key, p) {
+				st.Resent++
+			}
 			st.Queries++
 			st.Name(msg.Name).Count++
 		}
@@ -291,7 +303,7 @@ func (c *dnsCollector) Collect(w *Window) {
 	// is newer than an earlier reading, and now-p.ts would wrap around
 	now := monoNow()
 	for k, p := range c.clients.byKey {
-		if now > p.ts && now-p.ts > uint64(dnsTimeout) {
+		if now > p.last && now-p.last > uint64(dnsTimeout) {
 			c.clients.remove(k)
 			st := c.client(p.entity)
 			st.Timeouts++
@@ -304,7 +316,7 @@ func (c *dnsCollector) Collect(w *Window) {
 		}
 	}
 	for k, p := range c.servers.byKey {
-		if now > p.ts && now-p.ts > uint64(dnsTimeout) {
+		if now > p.last && now-p.last > uint64(dnsTimeout) {
 			c.servers.remove(k)
 			c.server(p.entity).Timeouts++
 		}

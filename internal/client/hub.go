@@ -114,7 +114,7 @@ func (h *HubSource) get(ctx context.Context, path string, q url.Values) ([]byte,
 			return nil, fmt.Errorf("capybara-hub %s/%s: %w (needs get on services/proxy in %s; or bypass the hub with --hub=off)", h.Namespace, h.Service, err, h.Namespace)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("capybara-hub %s/%s%s: %w", h.Namespace, h.Service, path, hubErr(err, b))
+			return nil, fmt.Errorf("capybara-hub %s/%s%s: %w", h.Namespace, h.Service, path, withBody(err, b))
 		}
 		return b, nil
 	}
@@ -152,9 +152,11 @@ func (h *HubSource) get(ctx context.Context, path string, q url.Values) ([]byte,
 	return b, nil
 }
 
-func hubErr(err error, body []byte) error {
-	if len(body) > 0 && len(body) < 512 {
-		return fmt.Errorf("%w: %s", err, string(body))
+// withBody adds what the agent or hub answered: the error of the API server's
+// proxy only has the status.
+func withBody(err error, body []byte) error {
+	if text := strings.TrimSpace(string(body)); text != "" && len(text) < 512 {
+		return fmt.Errorf("%w: %s", err, text)
 	}
 	return err
 }
@@ -164,8 +166,10 @@ func hubErr(err error, body []byte) error {
 type hubSnapshots struct {
 	Snapshots []*model.Snapshot `json:"snapshots"`
 	Errors    []string          `json:"errors"`
-	Meta      *k8smeta.Meta     `json:"meta"`
-	Scoped    bool              `json:"scoped"`
+	// ErrorNodes holds the node of each error, "" when it is not about one.
+	ErrorNodes []string      `json:"errorNodes"`
+	Meta       *k8smeta.Meta `json:"meta"`
+	Scoped     bool          `json:"scoped"`
 }
 
 const hubMetaTTL = 30 * time.Second
@@ -206,8 +210,12 @@ func (h *HubSource) Snapshots(ctx context.Context, from, to time.Time, lite bool
 		s.Clean()
 	}
 	var errs []error
-	for _, e := range resp.Errors {
-		errs = append(errs, errors.New(e))
+	for i, e := range resp.Errors {
+		err := errors.New(e)
+		if i < len(resp.ErrorNodes) && resp.ErrorNodes[i] != "" {
+			err = &NodeError{resp.ErrorNodes[i], err}
+		}
+		errs = append(errs, err)
 	}
 	h.metaMu.Lock()
 	if resp.Scoped && !scoped && !lite {
@@ -252,8 +260,15 @@ func (h *HubSource) Changes(ctx context.Context, since time.Time) ([]k8smeta.Cha
 	if err != nil {
 		return nil, err
 	}
-	var out []k8smeta.Change
-	return out, json.Unmarshal(b, &out)
+	return decodeList[k8smeta.Change](b)
+}
+
+func decodeList[T any](b []byte) ([]T, error) {
+	v, err := decode[[]T](b)
+	if err != nil {
+		return nil, err
+	}
+	return *v, nil
 }
 
 func (h *HubSource) PodEvents(ctx context.Context, ns, uid string) ([]k8smeta.PodEvent, error) {
@@ -261,8 +276,7 @@ func (h *HubSource) PodEvents(ctx context.Context, ns, uid string) ([]k8smeta.Po
 	if err != nil {
 		return nil, err
 	}
-	var out []k8smeta.PodEvent
-	return out, json.Unmarshal(b, &out)
+	return decodeList[k8smeta.PodEvent](b)
 }
 
 func (h *HubSource) Profile(ctx context.Context, node, entity string, seconds, hz int) (*model.Profile, error) {
@@ -282,6 +296,5 @@ func (h *HubSource) Counters(ctx context.Context, node, entity string, seconds i
 	if err != nil {
 		return nil, err
 	}
-	var c model.Counters
-	return &c, json.Unmarshal(b, &c)
+	return decode[model.Counters](b)
 }

@@ -18,7 +18,8 @@ agent:
   port: 9876
   # -- Collection interval.
   interval: 5s
-  # -- Full resolution history kept in memory.
+  # -- Full resolution history kept in memory. The agent keeps less of both
+  # when it does not fit into resources.limits.memory.
   fineRetention: 15m
   # -- 1-minute rollup history kept in memory.
   retention: 6h
@@ -52,9 +53,15 @@ agent:
 # is generated into a Secret that kubectl-capybara reads with the caller's RBAC.
 auth:
   enabled: true
+  # -- Name of the Secret the chart makes for the token.
   secretName: capybara-agent-token
   # -- Fixed token (default: generated once and kept across upgrades).
+  # Argo CD and `helm template` cannot look up the one in the cluster and make
+  # a new one each time: set this or existingSecret there.
   token: ""
+  # -- Use this Secret (key "token") and make none. After changing what is in
+  # it, run `helm upgrade` or restart the agents and the hub.
+  existingSecret: ""
 
 # -- Keep history and crash reports across agent restarts (hostPath on each node).
 persistence:
@@ -95,15 +102,20 @@ serviceAccount:
   name: ""
   annotations: {}
 
-# -- Create the namespace with the privileged Pod Security label. Leave false
-# when using `helm install --create-namespace` and label it yourself:
+# The namespace is not part of the chart: install with `--create-namespace`.
+# With Pod Security Admission it needs the privileged level:
 #   kubectl label ns <ns> pod-security.kubernetes.io/enforce=privileged
-namespace:
-  create: false
 
 rbac:
+  # -- Create the (Cluster)Roles and their bindings, for users and for the
+  # service accounts of the hub and the controller.
   create: true
-  # -- Who may use `kubectl capybara` (read cluster metadata + reach agents via the API server proxy).
+  # -- Who may use `kubectl capybara`: read cluster metadata, and reach the
+  # hub or, without one, the agents through the API server. For the agents
+  # that takes `get` on pods/proxy in this namespace, which Kubernetes cannot
+  # limit to a port: with hostNetwork these users can send GET requests to any
+  # port of the nodes, and to all pods here. Enable the hub, or give the chart
+  # a namespace of its own and bind only people you trust with that.
   viewers:
     groups: []
     users: []
@@ -142,7 +154,9 @@ hub:
   # -- Parallel agent requests per fan-out.
   concurrency: 64
   # -- Keep only the top N connections/pods per response unless the client
-  # asks otherwise (0: everything). Useful above ~500 nodes.
+  # asks otherwise (0: everything). Useful above ~500 nodes. New dependencies
+  # and connection storms are then not reported: telling them takes all
+  # connections of the baseline.
   defaultTop: 0
   # -- Memory grows with the number of pods (informer cache) and nodes
   # (cached fan-out); 1Gi is an estimate for ~1000 nodes / 30k pods, not measured.
@@ -152,6 +166,11 @@ hub:
       memory: 256Mi
     limits:
       memory: 1Gi
+  # -- With create: false, name is an existing account; see
+  # templates/hub.yaml for the permissions it needs when rbac.create is false.
+  serviceAccount:
+    create: true
+    name: ""
   nodeSelector: {}
   tolerations: []
   extraArgs: []
@@ -203,6 +222,10 @@ controller:
       memory: 128Mi
     limits:
       memory: 512Mi
+  # -- As hub.serviceAccount; see templates/controller.yaml.
+  serviceAccount:
+    create: true
+    name: ""
   nodeSelector: {}
   tolerations: []
   extraArgs: []

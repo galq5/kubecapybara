@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -235,17 +236,34 @@ type memPoint struct {
 	mem uint64
 }
 
-// project fits a line through the last samples of ser. It needs at least 6
-// over 60s, a clean linear trend (R² >= 0.6) and memory left to grow into.
+// project fits a line through the last samples of ser, from where the memory
+// was lowest. It needs at least 6 over two minutes, a clean linear trend
+// (R² >= 0.6) that still goes on and memory left to grow into.
 func project(ser []memPoint, limit uint64) (OOMRisk, bool) {
-	if len(ser) > 60 {
-		ser = ser[len(ser)-60:]
+	climb := ser[max(0, len(ser)-60):]
+	start := 0
+	for i, s := range climb {
+		if s.mem <= climb[start].mem {
+			start = i
+		}
 	}
+	climb = climb[start:]
+	before := ser[:len(ser)-len(climb)]
+	ser = climb
 	if len(ser) < 6 || limit == 0 {
 		return OOMRisk{}, false
 	}
+	// It was as high before and came down: garbage is collected, or a job is
+	// done again and again. Unless what ended it was the limit.
+	var peak uint64
+	for _, s := range before {
+		peak = max(peak, s.mem)
+	}
+	if peak >= ser[len(ser)-1].mem && float64(peak) < 0.9*float64(limit) {
+		return OOMRisk{}, false
+	}
 	last := ser[len(ser)-1]
-	if last.mem == 0 || last.mem >= limit || last.t.Sub(ser[0].t) < time.Minute {
+	if last.mem == 0 || last.mem >= limit || last.t.Sub(ser[0].t) < 2*time.Minute {
 		return OOMRisk{}, false
 	}
 	ts := make([]float64, len(ser))
@@ -258,11 +276,23 @@ func project(ser []memPoint, limit uint64) (OOMRisk, bool) {
 	if slope <= 0 || r2 < 0.6 {
 		return OOMRisk{}, false
 	}
+	// A process that starts or warms up grows and then levels off, and a line
+	// fits that well too. A leak grows in the second half of the samples about
+	// as fast as overall.
+	half, _ := slices.BinarySearch(ts, ts[len(ts)-1]/2)
+	recent, _ := linearFit(ts[half:], ys[half:])
+	if recent < slope/2 {
+		return OOMRisk{}, false
+	}
 	// a nearly flat trend projects centuries ahead: do not overflow into a
 	// negative ("imminent") ETA
 	secs := math.Min(float64(limit-last.mem)/slope, 100*365*24*3600)
 	return OOMRisk{Current: last.mem, Limit: limit, BytesPerSec: slope, ETA: time.Duration(secs) * time.Second, R2: r2}, true
 }
+
+// staleAfter is when a series without new samples is over. They are taken
+// every few seconds, and every minute for the distant past.
+const staleAfter = 3 * time.Minute
 
 // OOMRisks projects memory growth onto the limit of the pod and onto that
 // of its container closest to its own limit: whichever is reached first.
@@ -273,8 +303,16 @@ func OOMRisks(v *View) []OOMRisk {
 			continue
 		}
 		last := ser[len(ser)-1]
+		if v.To.Sub(last.Time) > staleAfter {
+			continue // whatever it was has ended
+		}
+		if uid, ok := strings.CutPrefix(id, "pod:"); ok {
+			if p := v.Meta.Pods[uid]; v.Meta.Gone[uid] != nil || (p != nil && p.Finished()) {
+				continue
+			}
+		}
 		var pod, ctr []memPoint
-		for _, s := range ser {
+		for _, s := range slices.Concat(v.MemTrend[id], ser) {
 			pod = append(pod, memPoint{s.Time, s.MemCurrent})
 			if s.Container != "" && s.Container == last.Container {
 				ctr = append(ctr, memPoint{s.Time, s.ContainerMem})
@@ -364,11 +402,77 @@ func isPolicyDrop(reason string) bool {
 		strings.HasPrefix(reason, "OVS") || reason == "XDP_DROP" || reason == "BPF_CGROUP_EGRESS" || reason == "IP_RPFILTER"
 }
 
-// PolicyDenials attributes filtering drops to endpoint pairs.
-func PolicyDenials(v *View) []Denial {
+// PolicyDenials attributes filtering drops to endpoint pairs. What is sent to
+// a Service without a pod is not among them: see Unserved.
+func PolicyDenials(v *View) []Denial { return v.filterDrops(false) }
+
+// Unserved are the packets to a Service that had no ready pod: kube-proxy
+// rejects them with a rule of its own, and the client is refused.
+func Unserved(v *View) []Denial { return v.filterDrops(true) }
+
+// unserved reports whether a drop is kube-proxy's answer for a Service that
+// has no ready pod. With one the address would have been replaced by the
+// pod's before any policy is looked at. A Service without a selector has its
+// endpoints from elsewhere.
+func (v *View) unserved(d *model.Drop) bool {
+	if d.Reason != "NETFILTER_DROP" {
+		return false
+	}
+	s := v.Meta.ServiceByIP(d.Dst)
+	if s == nil || len(s.Selector) == 0 {
+		return false
+	}
+	known := d.Port == 0 && d.Proto != "icmp" // the agent adds up small entries
+	for _, sp := range s.Ports {
+		known = known || uint16(sp.Port) == d.Port
+	}
+	if !known {
+		return false
+	}
+	for _, p := range v.Meta.PodsOfService(s) {
+		if at, ok := p.Conditions["Ready"]; ok && !at.After(v.From) && !p.Deleting && !p.Finished() {
+			return false // all the time
+		}
+	}
+	return true
+}
+
+type flowID struct {
+	client, server string // endpoint IDs
+	port           uint16
+}
+
+// filteredFlows counts the packets dropped by packet filtering per flow as the
+// client sees it: it connects to a Service, whose pod a policy is about. Port
+// 0 stands for the ports of which there were few.
+func (v *View) filteredFlows() map[flowID]uint64 {
+	out := map[flowID]uint64{}
+	for _, d := range append(PolicyDenials(v), Unserved(v)...) {
+		out[flowID{d.Src.ID, d.Dst.ID, d.Port}] += d.Count
+		p := v.Meta.Pod(strings.TrimPrefix(d.Dst.ID, "pod:"))
+		if p == nil {
+			continue
+		}
+		for _, s := range v.Meta.ServicesOfPod(p) {
+			svc := "svc:" + s.Namespace + "/" + s.Name
+			if d.Port == 0 {
+				out[flowID{d.Src.ID, svc, 0}] += d.Count
+				continue
+			}
+			for _, sp := range s.Ports {
+				if targetPort(sp, p) == d.Port {
+					out[flowID{d.Src.ID, svc, uint16(sp.Port)}] += d.Count
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (v *View) filterDrops(unserved bool) []Denial {
 	by := map[string]*Denial{}
 	for _, d := range v.Drops {
-		if !isPolicyDrop(d.Reason) {
+		if !isPolicyDrop(d.Reason) || v.unserved(d) != unserved {
 			continue
 		}
 		src, dst := v.IPEndpoint(d.Src, ""), v.IPEndpoint(d.Dst, "")
@@ -516,8 +620,9 @@ type BackendShare struct {
 // ServiceBalance describes how evenly a Service spreads load.
 type ServiceBalance struct {
 	Service   string
-	Backends  []BackendShare
-	Total     uint64 // connections (or bytes when there are no new connections)
+	Backends  []BackendShare // the ready ones first
+	Ready     int            // how many are ready: the others are to get nothing
+	Total     uint64         // connections to the ready ones (or bytes when there are no new connections)
 	ByBytes   bool
 	Imbalance float64 // busiest share / fair share
 }
@@ -531,13 +636,20 @@ func servicePorts(s *k8smeta.Service, p *k8smeta.Pod) map[uint16]bool {
 	ports := map[uint16]bool{}
 	for _, sp := range s.Ports {
 		ports[uint16(sp.Port)] = true
-		if n, err := strconv.ParseUint(sp.TargetPort, 10, 16); err == nil {
-			ports[uint16(n)] = true
-		} else if n, ok := p.TargetPort(sp.TargetPort); ok {
+		if n := targetPort(sp, p); n != 0 {
 			ports[n] = true
 		}
 	}
 	return ports
+}
+
+// targetPort is the port of a pod that a port of its Service stands for, or 0.
+func targetPort(sp k8smeta.ServicePort, p *k8smeta.Pod) uint16 {
+	if n, err := strconv.ParseUint(sp.TargetPort, 10, 16); err == nil {
+		return uint16(n)
+	}
+	n, _ := p.TargetPort(sp.TargetPort)
+	return n
 }
 
 // ServiceBalances measures the distribution of server-side traffic over
@@ -564,11 +676,14 @@ func ServiceBalances(v *View) []ServiceBalance {
 					bs.Bytes += e.Stats.BytesTx + e.Stats.BytesRx
 				}
 			}
-			conns += bs.Conns
-			bytes += bs.Bytes
+			if bs.Ready {
+				sb.Ready++
+				conns += bs.Conns
+				bytes += bs.Bytes
+			}
 			sb.Backends = append(sb.Backends, bs)
 		}
-		if len(sb.Backends) < 2 {
+		if sb.Ready < 2 {
 			continue
 		}
 		sb.Total = conns
@@ -589,10 +704,15 @@ func ServiceBalances(v *View) []ServiceBalance {
 				val = b.Bytes
 			}
 			b.Share = float64(val) / float64(sb.Total)
-			maxShare = math.Max(maxShare, b.Share)
+			if b.Ready {
+				maxShare = math.Max(maxShare, b.Share)
+			}
 		}
-		sb.Imbalance = maxShare * float64(len(sb.Backends))
+		sb.Imbalance = maxShare * float64(sb.Ready)
 		sort.Slice(sb.Backends, func(i, j int) bool {
+			if sb.Backends[i].Ready != sb.Backends[j].Ready {
+				return sb.Backends[i].Ready
+			}
 			if sb.Backends[i].Share != sb.Backends[j].Share {
 				return sb.Backends[i].Share > sb.Backends[j].Share
 			}

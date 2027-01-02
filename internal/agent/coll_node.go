@@ -97,6 +97,26 @@ func (c *nodeCollector) Close() error { return nil }
 // by the drop collector per flow; NIC counters are for real devices
 var virtualIf = []string{"lo", "veth", "cali", "cilium", "lxc", "flannel", "vxlan", "docker", "br-", "cni", "kube-", "tunl", "genev", "ifb", "dummy", "nodelocaldns", "virbr", "tap", "weave", "antrea", "ovs"}
 
+// nics returns the real network devices in /sys/class/net. What network
+// plugins call the host's end of a pod's interface (eni..., gke..., azv...)
+// does not matter: only real ones have a device. A node that is a container
+// itself has none, there the name decides.
+func nics(dir string) []string {
+	entries, _ := os.ReadDir(dir)
+	var real, other []string
+	for _, e := range entries {
+		if _, err := os.Lstat(filepath.Join(dir, e.Name(), "device")); err == nil {
+			real = append(real, e.Name())
+		} else if !isVirtualIf(e.Name()) {
+			other = append(other, e.Name())
+		}
+	}
+	if len(real) > 0 {
+		return real
+	}
+	return other
+}
+
 func isVirtualIf(name string) bool {
 	for _, p := range virtualIf {
 		if strings.HasPrefix(name, p) {
@@ -119,12 +139,7 @@ func (c *nodeCollector) delta(key string, cur uint64) uint64 {
 // agent runs with hostNetwork), softnet drops/squeezes and the NET_RX
 // softirq distribution over CPUs.
 func (c *nodeCollector) netStack(ns *model.NodeStats) {
-	entries, _ := os.ReadDir("/sys/class/net")
-	for _, e := range entries {
-		name := e.Name()
-		if isVirtualIf(name) {
-			continue
-		}
+	for _, name := range nics("/sys/class/net") {
 		dir := filepath.Join("/sys/class/net", name, "statistics")
 		r := func(f string) uint64 {
 			v, _ := readUint(filepath.Join(dir, f))
@@ -189,6 +204,8 @@ func scanExistingListeners(a *Agent) {
 	if err != nil {
 		return
 	}
+	a.rec.trackClosed(true)
+	defer a.rec.trackClosed(false)
 	owners := socketOwnerComms(a.cfg.ProcRoot)
 	seenNS := map[string]bool{}
 	// hostNetwork pods share the host namespace: its sockets belong to host
@@ -220,7 +237,7 @@ func scanExistingListeners(a *Agent) {
 				// from the socket inode instead of blaming "pause".
 				l.Comm = owners[l.inode]
 				l.Time = time.Now()
-				a.rec.Listen(l.Listen)
+				a.rec.Listen(l.Listen, l.inode)
 			}
 		}
 	}

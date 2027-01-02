@@ -4,6 +4,8 @@ package k8smeta
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/galq5/kubecapybara/internal/model"
 )
@@ -30,48 +33,14 @@ type Meta struct {
 	ReplicaSets   map[string]*ReplicaSet `json:"replicaSets"` // ns/name
 	Deployments   map[string]*Deployment `json:"deployments"` // ns/name
 	APIServerIPs  []string               `json:"apiServerIPs,omitempty"`
+	// Gone are the pods deleted a short while ago, by UID: see KeepGone.
+	Gone map[string]*GonePod `json:"gone,omitempty"`
 
-	podsByIP     map[string]*Pod
+	podsByIP     map[string][]ipUse
 	svcByIP      map[string]*Service
 	svcByKey     map[string]*Service
 	nodesByIP    map[string]*Node
 	apiServerIPs map[string]bool
-	gone         map[string]gonePod // by UID, see KeepGone
-}
-
-type gonePod struct {
-	pod *Pod
-	at  time.Time
-}
-
-// KeepGone remembers the pods of an earlier Meta that no longer exist for
-// keep: agent data of the last minutes still refers to them, and a crash
-// must not change its name when the crashed pod is deleted.
-func (m *Meta) KeepGone(prev *Meta, keep time.Duration) {
-	if prev == nil || prev == m {
-		return
-	}
-	now := time.Now()
-	m.gone = map[string]gonePod{}
-	for uid, g := range prev.gone {
-		if m.Pods[uid] == nil && now.Sub(g.at) < keep {
-			m.gone[uid] = g
-		}
-	}
-	for uid, p := range prev.Pods {
-		if m.Pods[uid] == nil {
-			m.gone[uid] = gonePod{p, now}
-		}
-	}
-}
-
-// Pod returns a pod by UID, also one that was deleted recently when that
-// is known (see KeepGone).
-func (m *Meta) Pod(uid string) *Pod {
-	if p := m.Pods[uid]; p != nil {
-		return p
-	}
-	return m.gone[uid].pod
 }
 
 // Pod is the subset of a pod we need.
@@ -168,6 +137,7 @@ type ReplicaSet struct {
 	Name       string    `json:"name"`
 	Deployment string    `json:"deployment,omitempty"`
 	Revision   string    `json:"revision,omitempty"`
+	History    string    `json:"history,omitempty"` // earlier revisions, when it was rolled back to: "3,5"
 	Hash       string    `json:"hash,omitempty"`
 	Created    time.Time `json:"created"`
 }
@@ -287,7 +257,7 @@ func FromObjects(o Objects, clusterDomain string) *Meta {
 		m.addRS(rs)
 	}
 	for _, d := range o.Deployments {
-		dep := &Deployment{Namespace: d.Namespace, Name: d.Name, Revision: d.Annotations["deployment.kubernetes.io/revision"]}
+		dep := &Deployment{Namespace: d.Namespace, Name: d.Name, Revision: d.Annotations[AnnRevision]}
 		if d.Spec.Selector != nil {
 			dep.Selector = d.Spec.Selector.MatchLabels
 		}
@@ -309,11 +279,18 @@ func FromObjects(o Objects, clusterDomain string) *Meta {
 	return m
 }
 
+// Annotations of the Deployment controller that Meta is made from.
+const (
+	AnnRevision        = "deployment.kubernetes.io/revision"
+	AnnRevisionHistory = "deployment.kubernetes.io/revision-history"
+)
+
 func (m *Meta) addRS(rs *appsv1.ReplicaSet) {
 	r := &ReplicaSet{
 		Namespace: rs.Namespace,
 		Name:      rs.Name,
-		Revision:  rs.Annotations["deployment.kubernetes.io/revision"],
+		Revision:  rs.Annotations[AnnRevision],
+		History:   rs.Annotations[AnnRevisionHistory],
 		Hash:      rs.Labels["pod-template-hash"],
 		Created:   rs.CreationTimestamp.Time,
 	}
@@ -334,9 +311,22 @@ func firstLabel(l map[string]string, keys ...string) string {
 	return ""
 }
 
+// AnnMirror marks the API object of a static pod (the control plane of
+// kubeadm) and holds the UID the kubelet runs the pod with.
+const AnnMirror = corev1.MirrorPodAnnotationKey
+
+// uidOf returns the UID the node knows a pod by: that of its cgroup and its
+// events. The object the kubelet makes for a static pod has another one.
+func uidOf(p *corev1.Pod) string {
+	if uid := p.Annotations[AnnMirror]; uid != "" {
+		return uid
+	}
+	return string(p.UID)
+}
+
 func convertPod(p *corev1.Pod) *Pod {
 	pod := &Pod{
-		UID:          string(p.UID),
+		UID:          uidOf(p),
 		Namespace:    p.Namespace,
 		Name:         p.Name,
 		Node:         p.Spec.NodeName,
@@ -518,16 +508,7 @@ func LoadPodEvents(ctx context.Context, cs kubernetes.Interface, ns, uid string)
 	}
 	var out []PodEvent
 	for _, e := range list.Items {
-		first, last := e.FirstTimestamp.Time, e.LastTimestamp.Time
-		if first.IsZero() {
-			first = e.EventTime.Time
-		}
-		if first.IsZero() {
-			first = e.CreationTimestamp.Time
-		}
-		if last.IsZero() {
-			last = first
-		}
+		first, last := eventTimes(&e)
 		out = append(out, PodEvent{Reason: model.CleanText(e.Reason), Message: model.CleanText(e.Message), Type: e.Type, First: first, Last: last, Count: e.Count})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].First.Before(out[j].First) })
@@ -588,28 +569,13 @@ func (p *Pod) Requests() (cpuReq, cpuLim, memReq, memLim int64) {
 
 // Index builds the lookup tables. It must be called after deserialising.
 func (m *Meta) Index() {
-	m.podsByIP = map[string]*Pod{}
+	m.indexIPs()
 	m.svcByIP = map[string]*Service{}
 	m.svcByKey = map[string]*Service{}
 	m.nodesByIP = map[string]*Node{}
 	m.apiServerIPs = map[string]bool{}
 	for _, ip := range m.APIServerIPs {
 		m.apiServerIPs[ip] = true
-	}
-	for _, p := range m.Pods {
-		if p.HostNetwork || p.Finished() {
-			continue
-		}
-		for _, ip := range append([]string{p.IP}, p.IPs...) {
-			if ip == "" {
-				continue
-			}
-			// prefer running, non-deleting pods when IPs are reused
-			if cur, ok := m.podsByIP[ip]; ok && !cur.Deleting && cur.Created.After(p.Created) {
-				continue
-			}
-			m.podsByIP[ip] = p
-		}
 	}
 	for _, s := range m.Services {
 		m.svcByKey[s.Namespace+"/"+s.Name] = s
@@ -628,9 +594,6 @@ func (m *Meta) Index() {
 		}
 	}
 }
-
-// PodByIP returns the (non hostNetwork) pod owning an IP.
-func (m *Meta) PodByIP(ip string) *Pod { return m.podsByIP[ip] }
 
 // ServiceByIP returns the service with a cluster IP.
 func (m *Meta) ServiceByIP(ip string) *Service { return m.svcByIP[ip] }
@@ -691,6 +654,11 @@ func (m *Meta) PodsOfService(s *Service) []*Pod {
 	return out
 }
 
+// Selects reports whether the service selects a pod.
+func (s *Service) Selects(p *Pod) bool {
+	return len(s.Selector) > 0 && p.Namespace == s.Namespace && matches(s.Selector, p.Labels)
+}
+
 // ServicesOfPod returns the services selecting a pod.
 func (m *Meta) ServicesOfPod(p *Pod) []*Service {
 	var out []*Service
@@ -732,8 +700,37 @@ var changeReasons = map[string]string{
 	"NodeHasDiskPressure": "node", "NodeHasMemoryPressure": "node", "EvictionThresholdMet": "node",
 }
 
+// configMaps lists the metadata of all ConfigMaps: their contents can be
+// hundreds of megabytes.
+func configMaps(ctx context.Context, cs kubernetes.Interface) ([]metav1.PartialObjectMetadata, error) {
+	rc, _ := cs.CoreV1().RESTClient().(*rest.RESTClient)
+	if rc == nil { // a fake clientset
+		return nil, errors.New("no REST client")
+	}
+	var out []metav1.PartialObjectMetadata
+	for next := ""; ; {
+		req := rc.Get().Resource("configmaps").Param("limit", "500").
+			SetHeader("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json")
+		if next != "" {
+			req.Param("continue", next)
+		}
+		b, err := req.DoRaw(ctx)
+		if err != nil {
+			return out, err
+		}
+		var page metav1.PartialObjectMetadataList
+		if err := json.Unmarshal(b, &page); err != nil {
+			return out, err
+		}
+		out = append(out, page.Items...)
+		if next = page.Continue; next == "" {
+			return out, nil
+		}
+	}
+}
+
 // LoadChanges returns cluster changes since a time: interesting events,
-// ConfigMap updates, new ReplicaSets (rollouts) and new nodes. Older
+// ConfigMap updates, rollouts and rollbacks, and new nodes. Older
 // changes than the API server's event retention (1h by default) are lost.
 func LoadChanges(ctx context.Context, cs kubernetes.Interface, m *Meta, since time.Time) ([]Change, error) {
 	var out []Change
@@ -746,13 +743,7 @@ func LoadChanges(ctx context.Context, cs kubernetes.Interface, m *Meta, since ti
 		if !ok {
 			continue
 		}
-		t := e.LastTimestamp.Time
-		if t.IsZero() {
-			t = e.EventTime.Time
-		}
-		if t.IsZero() {
-			t = e.CreationTimestamp.Time
-		}
+		_, t := eventTimes(&e)
 		if t.Before(since) {
 			continue
 		}
@@ -763,8 +754,8 @@ func LoadChanges(ctx context.Context, cs kubernetes.Interface, m *Meta, since ti
 		out = append(out, Change{Time: t, Kind: kind, Namespace: e.InvolvedObject.Namespace, Name: e.InvolvedObject.Kind + "/" + e.InvolvedObject.Name,
 			Text: text, Warning: e.Type == "Warning"})
 	}
-	if cms, err := cs.CoreV1().ConfigMaps("").List(ctx, metav1.ListOptions{}); err == nil {
-		for _, c := range cms.Items {
+	if cms, err := configMaps(ctx, cs); err == nil {
+		for _, c := range cms {
 			var last time.Time
 			for _, mf := range c.ManagedFields {
 				if mf.Time != nil && mf.Time.After(last) {
@@ -777,10 +768,11 @@ func LoadChanges(ctx context.Context, cs kubernetes.Interface, m *Meta, since ti
 		}
 	}
 	if m != nil {
+		out = append(out, reusedRollouts(evs.Items, m, since)...)
 		for _, rs := range m.ReplicaSets {
 			if !rs.Created.Before(since) && rs.Deployment != "" {
 				out = append(out, Change{Time: rs.Created, Kind: "rollout", Namespace: rs.Namespace, Name: "Deployment/" + rs.Deployment,
-					Text: fmt.Sprintf("rollout of deployment %s/%s (revision %s)", rs.Namespace, rs.Deployment, rs.Revision)})
+					Text: fmt.Sprintf("rollout of deployment %s/%s (revision %s)", rs.Namespace, rs.Deployment, rs.firstRevision())})
 			}
 		}
 		for _, n := range m.Nodes {

@@ -47,6 +47,8 @@ type options struct {
 	costPerGB     float64
 	output        string
 	noColor       bool
+	ascii         bool
+	asciiSet      bool // --ascii given explicitly
 	noK8s         bool
 	filter        string
 
@@ -96,6 +98,7 @@ Run without arguments for the interactive dashboard.`,
 			if f := cmd.Root().PersistentFlags().Lookup("top"); f != nil {
 				o.topSet = f.Changed
 			}
+			o.asciiSet = cmd.Root().PersistentFlags().Changed("ascii")
 			if f := cmd.Flags().Lookup("list-rules"); f != nil && f.Changed {
 				return nil // describes the doctor: needs no agents
 			}
@@ -110,7 +113,7 @@ Run without arguments for the interactive dashboard.`,
 	pf.StringVar(&o.agentSelector, "agent-selector", "app.kubernetes.io/name=capybara-agent", "label selector of agent pods")
 	pf.IntVar(&o.agentPort, "agent-port", 9876, "agent API port")
 	pf.StringSliceVar(&o.agents, "agent", nil, "talk to agents directly (http://host:9876), repeatable; bypasses the API server proxy")
-	pf.StringVar(&o.agentToken, "agent-token", os.Getenv("CAPYBARA_AGENT_TOKEN"), "agent API token for --agent (default $CAPYBARA_AGENT_TOKEN)")
+	pf.StringVar(&o.agentToken, "agent-token", "", "agent API token for --agent (default $CAPYBARA_AGENT_TOKEN)")
 	pf.StringVar(&o.agentTokenSecret, "agent-token-secret", "capybara-agent-token", "Secret in the agent namespace holding the agent API token (key \"token\")")
 	pf.StringVar(&o.fromFile, "from-file", "", "read data from a snapshot bundle instead of live agents")
 	pf.DurationVarP(&o.window, "window", "w", time.Minute, "time window to analyse")
@@ -119,6 +122,7 @@ Run without arguments for the interactive dashboard.`,
 	pf.Float64Var(&o.costPerGB, "cost-per-gb", 0.01, "inter-zone transfer price in USD per GB per direction")
 	pf.StringVarP(&o.output, "output", "o", "text", "output format: text or json")
 	pf.BoolVar(&o.noColor, "no-color", false, "disable colors")
+	pf.BoolVar(&o.ascii, "ascii", render.NeedsASCII(os.Getenv), "draw with ASCII characters only; the default depends on $TERM and the locale")
 	pf.BoolVar(&o.noK8s, "no-k8s", false, "do not query the Kubernetes API for names (with --agent)")
 	pf.StringVarP(&o.filter, "filter", "f", "", "only show rows containing this text")
 	pf.StringVar(&o.hub, "hub", "auto", "capybara-hub: auto (use it when deployed in the agent namespace), off (query every agent), or a URL")
@@ -168,6 +172,15 @@ func (o *options) style() render.Style {
 	return render.Style{Color: color}
 }
 
+// stdout is where text reports go. Files and pipes always get UTF-8, unless
+// --ascii is given.
+func (o *options) stdout() io.Writer {
+	if o.ascii && (o.asciiSet || isatty.IsTerminal(os.Stdout.Fd())) {
+		return render.ASCIIWriter{W: os.Stdout}
+	}
+	return os.Stdout
+}
+
 func (o *options) kubeClient() (kubernetes.Interface, error) {
 	if o.cs != nil {
 		return o.cs, nil
@@ -193,6 +206,9 @@ func (o *options) kubeClient() (kubernetes.Interface, error) {
 func (o *options) init() error {
 	if o.output != "text" && o.output != "json" {
 		return fmt.Errorf("unsupported output %q (text or json)", o.output)
+	}
+	if o.agentToken == "" { // not as the default of the flag: --help prints those
+		o.agentToken = os.Getenv("CAPYBARA_AGENT_TOKEN")
 	}
 	if o.sloFile != "" {
 		slos, err := analysis.LoadSLOs(o.sloFile)
@@ -346,12 +362,8 @@ func (o *options) load(ctx context.Context, withBase bool) (*tui.Result, error) 
 	if err != nil {
 		res.Warnings = append(res.Warnings, "kubernetes metadata unavailable: "+err.Error())
 	}
-	if o.namespace != "" && meta == nil {
-		why := err
-		if why == nil {
-			why = errors.New("no usable kubeconfig, --no-k8s, or a bundle saved without it")
-		}
-		return nil, fmt.Errorf("-n %s needs Kubernetes metadata to tell which pods are in the namespace: %w", o.namespace, why)
+	if err := o.needMeta(meta, err); err != nil {
+		return nil, err
 	}
 	snaps = hub.Apply(snaps, meta, hub.Scope{Namespace: o.namespace})
 	res.View = analysis.Build(snaps, meta, o.aopts())
@@ -370,6 +382,18 @@ func (o *options) load(ctx context.Context, withBase bool) (*tui.Result, error) 
 	return res, nil
 }
 
+// needMeta reports why data cannot be limited to the namespace of -n: meta
+// was not loaded, because of err if that is known.
+func (o *options) needMeta(meta *k8smeta.Meta, err error) error {
+	if o.namespace == "" || meta != nil {
+		return nil
+	}
+	if err == nil {
+		err = errors.New("no usable kubeconfig, --no-k8s, or a bundle saved without it")
+	}
+	return fmt.Errorf("-n %s needs Kubernetes metadata to tell which pods are in the namespace: %w", o.namespace, err)
+}
+
 // baselineCacheTTL bounds how often the (large, slowly changing) baseline is
 // re-fetched by the dashboard.
 const baselineCacheTTL = time.Minute
@@ -383,6 +407,9 @@ func (o *options) baselineView(ctx context.Context, from time.Time, meta *k8smet
 		return o.baseCache
 	}
 	bf := from.Add(-o.baseline)
+	if _, ok := o.src.(*client.FileSource); ok {
+		bf = time.Time{} // whatever it was saved with
+	}
 	bs, _ := o.src.Snapshots(ctx, bf, from, true)
 	if len(bs) == 0 || !hasData(bs) {
 		return nil
@@ -458,7 +485,7 @@ func (o *options) runTop(ctx context.Context) error {
 		interval = time.Hour
 	}
 	return tui.Run(func(ctx context.Context) (*tui.Result, error) { return o.load(ctx, true) },
-		tui.Options{Source: o.src.Describe(), Namespace: o.namespace, Interval: interval, Window: o.window})
+		tui.Options{Source: o.src.Describe(), Namespace: o.namespace, Interval: interval, Window: o.window, ASCII: o.ascii})
 }
 
 func (o *options) runDoctorText(ctx context.Context) error {
@@ -468,15 +495,15 @@ func (o *options) runDoctorText(ctx context.Context) error {
 	}
 	o.warn(res)
 	if o.output == "json" {
-		return o.jsonOut(os.Stdout, res.Findings)
+		return o.jsonOut(os.Stdout, render.FilterFindings(res.Findings, o.filt()))
 	}
 	st := o.style()
-	render.Header(os.Stdout, st, res.View, o.src.Describe())
+	render.Header(o.stdout(), st, res.View, o.src.Describe())
 	fmt.Println()
 	if o.flat {
-		render.Doctor(os.Stdout, st, res.Findings, o.filt())
+		render.Doctor(o.stdout(), st, res.Findings, o.filt())
 	} else {
-		render.Problems(os.Stdout, st, res.Problems, o.filt())
+		render.Problems(o.stdout(), st, res.Problems, o.filt())
 	}
 	return nil
 }

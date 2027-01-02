@@ -48,7 +48,8 @@ func TestAggregateFindingKeepsItsIdentity(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			uid := fmt.Sprintf("%s-%d", ns, i)
 			m.Pods[uid] = &k8smeta.Pod{UID: uid, Namespace: ns, Name: uid, Node: "n", IP: fmt.Sprintf("10.0.%d.%d", len(ns), i+1),
-				Labels: map[string]string{"app": "api"}, Workload: "Deployment/api", Phase: "Running"}
+				Labels: map[string]string{"app": "api"}, Workload: "Deployment/api", Phase: "Running",
+				Conditions: map[string]time.Time{"Ready": now.Add(-time.Hour)}}
 		}
 	}
 	m.Index()

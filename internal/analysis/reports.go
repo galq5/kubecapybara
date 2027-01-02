@@ -232,7 +232,7 @@ type DNSNameStat struct {
 	model.DNSName
 }
 
-// TopDNSNames returns the most queried names across entities.
+// TopDNSNames returns the n most queried names across entities (0: all).
 func TopDNSNames(v *View, n int) []DNSNameStat {
 	agg := map[string]*DNSNameStat{}
 	for _, e := range v.Entities {
@@ -259,7 +259,15 @@ func TopDNSNames(v *View, n int) []DNSNameStat {
 	for _, a := range agg {
 		out = append(out, *a)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Count > out[j].Count })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Name < out[j].Name
+	})
+	if n <= 0 {
+		return out
+	}
 	return top(out, n)
 }
 

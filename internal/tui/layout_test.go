@@ -289,3 +289,40 @@ func TestAppsMergesReplicas(t *testing.T) {
 		}
 	}
 }
+
+// The row under the cursor stays selected when the data is refreshed, also
+// when the cursor was moved with the mouse wheel.
+func TestWheelKeepsTheSelection(t *testing.T) {
+	m := demoModel(t, 120, 40)
+	m.switchTab(tabPods)
+	if len(m.rowIDs) < 7 {
+		t.Fatalf("%d rows", len(m.rowIDs))
+	}
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelUp, Action: tea.MouseActionPress})
+	id := m.rowIDs[3]
+	if m.tbl.Cursor() != 3 {
+		t.Fatalf("the wheel moved to %d", m.tbl.Cursor())
+	}
+	press(m, "s") // another order
+	if c := m.tbl.Cursor(); m.rowIDs[c] != id {
+		t.Errorf("%s is selected instead of %s", m.rowIDs[c], id)
+	}
+}
+
+// ctrl+c leaves, whatever has the focus.
+func TestQuitWhileFiltering(t *testing.T) {
+	m := demoModel(t, 120, 40)
+	press(m, "/", "q")
+	if m.filter.Value() != "q" {
+		t.Fatalf("filter %q", m.filter.Value())
+	}
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("ctrl+c does nothing")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Error("ctrl+c does not quit")
+	}
+}

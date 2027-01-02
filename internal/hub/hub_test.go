@@ -4,12 +4,14 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/galq5/kubecapybara/internal/client"
 	"github.com/galq5/kubecapybara/internal/hub"
@@ -253,5 +256,126 @@ func TestHubHTTP(t *testing.T) {
 	}
 	if r := get("/metrics", nil); r.StatusCode != http.StatusOK {
 		t.Fatalf("metrics: %d", r.StatusCode)
+	}
+}
+
+// A pod that lived for a moment, between two looks at the cluster, has a name
+// afterwards.
+func TestHubKnowsShortLivedPods(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	h, err := hub.New(hub.Config{AgentNamespace: "capybara", AgentSelector: "a=b", MetaRefresh: time.Nanosecond}, cs, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := h.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p := appPod("n1", "shop")
+	p.Name, p.UID, p.Status.PodIP = "run", "run", "10.1.0.77"
+	pods := cs.CoreV1().Pods("shop")
+	if _, err := pods.Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pods.Delete(ctx, "run", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for i := 0; i < 100; i++ {
+		if m := h.Meta(); m.Gone["run"] != nil {
+			if got := m.PodsByIP("10.1.0.77", now.Add(-time.Minute), now); len(got) != 1 || got[0].Name != "run" {
+				t.Errorf("pods with its address: %v", got)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Error("the pod is not known")
+}
+
+// A node whose agent does not run is an error of its own, or its findings
+// would be taken for solved.
+func TestHubReportsMissingAgents(t *testing.T) {
+	port, _ := startAgents(t, "n1")
+	stuck := agentPod(1, "n2")
+	stuck.Status = corev1.PodStatus{Phase: corev1.PodPending, ContainerStatuses: []corev1.ContainerStatus{{
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}}
+	cs := fake.NewSimpleClientset(agentPod(0, "n1"), stuck)
+	h, err := hub.New(hub.Config{AgentNamespace: "capybara", AgentSelector: "app.kubernetes.io/name=capybara-agent", AgentPort: port, Token: token},
+		cs, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h.Handler())
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := h.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// nobody asked for data yet
+	resp, err := http.Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(b), "\ncapybara_hub_agents 1\n") || !strings.Contains(string(b), "\ncapybara_hub_agents_missing 1\n") {
+		t.Errorf("metrics:\n%s", b)
+	}
+	to := time.Now()
+	check := func(src client.Source) {
+		t.Helper()
+		snaps, errs := src.Snapshots(ctx, to.Add(-time.Minute), to, false)
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "ImagePullBackOff") {
+			t.Fatalf("%d snapshots, errors %v", len(snaps), errs)
+		}
+		if e := (*client.NodeError)(nil); !errors.As(errs[0], &e) || e.Node != "n2" {
+			t.Errorf("error of no node: %#v", errs[0])
+		}
+	}
+	check(&client.HubSource{URL: srv.URL, Token: token})
+	// without the hub; the fake clientset has no proxy for the one that runs
+	only := client.NewKubeSource(fake.NewSimpleClientset(stuck), "capybara", "app.kubernetes.io/name=capybara-agent", port, "cluster.local", "")
+	check(only)
+	if _, err := only.Profile(ctx, "n2", "pod:x", 1, 99); err == nil || !strings.Contains(err.Error(), "ImagePullBackOff") {
+		t.Errorf("profile: %v", err)
+	}
+}
+
+// The API server is asked for the changes at most every 30 seconds, also when
+// there are none or it does not answer.
+func TestHubChangesAreCached(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		cs := fake.NewSimpleClientset()
+		var lists atomic.Int64
+		cs.PrependReactor("list", "events", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.(k8stesting.ListAction).GetListRestrictions().Fields.String() != "" {
+				return false, nil, nil // names of deleted pods
+			}
+			lists.Add(1)
+			if fails {
+				return true, nil, errors.New("overloaded")
+			}
+			return false, nil, nil
+		})
+		h, err := hub.New(hub.Config{AgentNamespace: "capybara", AgentSelector: "a=b"}, cs, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := h.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 3; i++ {
+			if _, err := h.Changes(ctx, time.Now().Add(-time.Hour)); (err != nil) != fails {
+				t.Errorf("fails=%v: %v", fails, err)
+			}
+		}
+		if n := lists.Load(); n != 1 {
+			t.Errorf("fails=%v: %d lists", fails, n)
+		}
 	}
 }

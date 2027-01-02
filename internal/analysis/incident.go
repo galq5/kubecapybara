@@ -42,6 +42,20 @@ func groupHTTP(v *View, ids map[string]bool) (n, bad uint64, h model.Hist) {
 	return
 }
 
+// jumped reports whether x is a problem when med is normal: three times as
+// much, or 10 more failures in every 100 requests however many there were.
+func (m metricDef) jumped(med, x float64) bool {
+	if x < m.floor {
+		return false
+	}
+	return med > 0 && x >= 3*med || med == 0 && m.unit != "us" || m.unit == "ratio" && x-med >= 0.1
+}
+
+// recovered reports whether x is normal again after a jump from med.
+func (m metricDef) recovered(med, x float64) bool {
+	return x < 1.5*med+m.floor/3 && (m.unit != "ratio" || x-med < 0.05)
+}
+
 var incidentMetrics = []metricDef{
 	{"HTTP p99", "us", 10000, func(v *View, ids map[string]bool) (float64, bool) {
 		n, _, h := groupHTTP(v, ids)
@@ -104,7 +118,7 @@ func formatUnit(unit string, v float64) string {
 
 // Incident builds a timeline from per-step views (oldest first), the view
 // of the whole range (for agent signals) and cluster changes. Metric jumps
-// (3x the median of the preceding steps) are correlated with the latest
+// (see metricDef.jumped, from the median of the preceding steps) are correlated with the latest
 // change within 15 minutes before them, preferring the same namespace.
 func Incident(steps []*View, whole *View, changes []k8smeta.Change) []TimelineItem {
 	var out []TimelineItem
@@ -135,15 +149,18 @@ func Incident(steps []*View, whole *View, changes []k8smeta.Change) []TimelineIt
 	ns := map[string]string{}
 	for _, v := range steps {
 		for _, e := range v.PodEntities() {
-			if e.Pod == nil {
+			// also the pods a rollout has replaced: what they did is what a
+			// bad revision is compared with
+			p := v.Meta.Pod(strings.TrimPrefix(e.ID, "pod:"))
+			if p == nil {
 				continue
 			}
-			k := e.Pod.Namespace + "/" + e.Pod.Workload
+			k := p.Namespace + "/" + p.Workload
 			if groups[k] == nil {
 				groups[k] = map[string]bool{}
 			}
 			groups[k][e.ID] = true
-			ns[k] = e.Pod.Namespace
+			ns[k] = p.Namespace
 		}
 	}
 	for wl, ids := range groups {
@@ -161,13 +178,13 @@ func Incident(steps []*View, whole *View, changes []k8smeta.Change) []TimelineIt
 					sort.Float64s(sorted)
 					med := sorted[(len(sorted)-1)/2]
 					switch {
-					case !degraded && x >= m.floor && (x >= 3*med && med > 0 || med == 0 && m.unit != "us"):
+					case !degraded && m.jumped(med, x):
 						degraded, base = true, med
 						it := TimelineItem{Time: v.From, Kind: "metric", Severity: model.SevWarn, Subject: wl,
 							Text: fmt.Sprintf("%s rose: %s → %s", m.name, formatUnit(m.unit, med), formatUnit(m.unit, x))}
-						it.Cause = correlate(changes, v.To, ns[wl], wl)
+						it.Cause = correlate(changes, v.From, v.To, ns[wl], wl)
 						out = append(out, it)
-					case degraded && x < 1.5*base+m.floor/3:
+					case degraded && m.recovered(base, x):
 						degraded = false
 						out = append(out, TimelineItem{Time: v.From, Kind: "metric", Subject: wl,
 							Text: fmt.Sprintf("%s recovered: %s", m.name, formatUnit(m.unit, x))})
@@ -183,26 +200,36 @@ func Incident(steps []*View, whole *View, changes []k8smeta.Change) []TimelineIt
 	return out
 }
 
-// correlate returns the latest change shortly before t, preferring the same
-// workload, then the same namespace, then any rollout/node/config change.
-func correlate(changes []k8smeta.Change, t time.Time, ns, workload string) string {
+// correlate returns the latest change during a step (from, to) or shortly
+// before it, preferring the same workload, then the same namespace, then the rest of the cluster. What
+// somebody has changed comes before what follows from it: pods are stopped
+// and probes fail during a rollout, and because of it.
+func correlate(changes []k8smeta.Change, from, to time.Time, ns, workload string) string {
 	_, wlName, _ := strings.Cut(strings.TrimPrefix(workload, ns+"/"), "/")
 	best, bestScore := "", 0
 	for _, c := range changes {
-		if c.Time.After(t) || t.Sub(c.Time) > 15*time.Minute {
+		if c.Time.After(to) || from.Sub(c.Time) > 15*time.Minute {
 			continue
 		}
-		score := 1
-		switch {
-		case wlName != "" && strings.Contains(c.Name, wlName):
+		score := 2
+		if c.Namespace == ns && c.Namespace != "" {
 			score = 4
-		case c.Namespace == ns && c.Namespace != "":
-			score = 3
-		case c.Kind == "rollout" || c.Kind == "node" || c.Kind == "config":
-			score = 2
+			// its pods and ConfigMaps are named after it, and so may be
+			// another Deployment
+			kind, name, _ := strings.Cut(c.Name, "/")
+			if wlName != "" && (name == wlName || kind != "Deployment" && strings.HasPrefix(name, wlName+"-")) {
+				score = 6
+			}
+		}
+		if c.Kind == "rollout" || c.Kind == "node" || c.Kind == "config" {
+			score++
 		}
 		if score >= bestScore {
-			best, bestScore = fmt.Sprintf("%s before: %s", t.Sub(c.Time).Round(time.Second), c.Text), score
+			when := from.Sub(c.Time).Round(time.Second).String() + " before"
+			if c.Time.After(from) {
+				when = c.Time.Sub(from).Round(time.Second).String() + " into this step"
+			}
+			best, bestScore = when+": "+c.Text, score
 		}
 	}
 	return best

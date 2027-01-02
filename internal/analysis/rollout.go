@@ -3,6 +3,7 @@ package analysis
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ type RolloutGroup struct {
 	Revision string
 	Hash     string
 	New      bool
+	Gone     bool // replaced within the window: its pods are deleted
 	Pods     []*k8smeta.Pod
 	M        RolloutMetrics
 }
@@ -24,6 +26,7 @@ type RolloutGroup struct {
 // RolloutMetrics aggregates the health of a set of pods.
 type RolloutMetrics struct {
 	Pods       int
+	PodSeconds float64 // how long the pods were there within the window
 	Ready      int
 	Restarts   int32
 	Crashes    int
@@ -39,7 +42,7 @@ type RolloutMetrics struct {
 	DNSQueries uint64
 	DNSErrors  uint64
 	DNSLat     model.Hist
-	CPUCores   float64
+	CPUSeconds float64
 	MemBytes   uint64
 	RunQ       model.Hist
 	Throttled  uint64
@@ -78,6 +81,9 @@ func Rollout(v *View, ns, deploy string) (*RolloutReport, error) {
 		if p.Namespace != ns || p.Workload != "Deployment/"+deploy {
 			continue
 		}
+		if p.Finished() && !p.Deleting {
+			continue // evicted: it is replaced, and its object stays for long
+		}
 		g, ok := groups[p.TemplateHash]
 		if !ok {
 			g = &RolloutGroup{Name: p.OwnerName, Hash: p.TemplateHash}
@@ -88,6 +94,11 @@ func Rollout(v *View, ns, deploy string) (*RolloutReport, error) {
 	var list []*RolloutGroup
 	for _, g := range groups {
 		if len(g.Pods) > 0 {
+			list = append(list, g)
+		}
+	}
+	if len(list) == 1 {
+		if g := v.replaced(ns, deploy, list[0].Hash, groups); g != nil {
 			list = append(list, g)
 		}
 	}
@@ -109,7 +120,7 @@ func Rollout(v *View, ns, deploy string) (*RolloutReport, error) {
 	rep.Groups = list
 	if len(list) == 1 {
 		rep.Verdict = "only one revision is running: nothing to compare (showing its health)"
-		rep.Rows = compare(RolloutMetrics{}, list[0].M, v)
+		rep.Rows = compare(RolloutMetrics{}, list[0].M)
 		rep.Healthy = true
 		for _, r := range rep.Rows {
 			if r.Bad {
@@ -122,7 +133,10 @@ func Rollout(v *View, ns, deploy string) (*RolloutReport, error) {
 	for _, g := range list[1:] {
 		old = mergeMetrics(old, g.M)
 	}
-	rep.Rows = compare(old, list[0].M, v)
+	rep.Rows = compare(old, list[0].M)
+	if list[1].Gone {
+		rep.Rows[0].Old = "deleted" // rather than how ready they were while stopping
+	}
 	bad := 0
 	for _, r := range rep.Rows {
 		if r.Bad {
@@ -138,6 +152,30 @@ func Rollout(v *View, ns, deploy string) (*RolloutReport, error) {
 	return rep, nil
 }
 
+// replaced returns the revision whose pods the running one (hash) replaced,
+// when they were still active in the window.
+func (v *View) replaced(ns, deploy, hash string, groups map[string]*RolloutGroup) *RolloutGroup {
+	gone := map[string][]*k8smeta.Pod{}
+	for _, g := range v.Meta.Gone {
+		p := g.Pod
+		if p.Namespace == ns && p.Workload == "Deployment/"+deploy && p.TemplateHash != hash && v.Entities["pod:"+p.UID] != nil {
+			gone[p.TemplateHash] = append(gone[p.TemplateHash], p)
+		}
+	}
+	var out *RolloutGroup
+	for h, pods := range gone {
+		if out != nil && newestPod(pods) <= newestPod(out.Pods) {
+			continue
+		}
+		out = &RolloutGroup{Name: pods[0].OwnerName, Hash: h, Gone: true}
+		if g := groups[h]; g != nil { // its ReplicaSet is kept for a rollback
+			out.Name, out.Revision = g.Name, g.Revision
+		}
+		out.Pods = pods
+	}
+	return out
+}
+
 func newestPod(pods []*k8smeta.Pod) int64 {
 	var t int64
 	for _, p := range pods {
@@ -151,24 +189,32 @@ func newestPod(pods []*k8smeta.Pod) int64 {
 func (v *View) groupMetrics(pods []*k8smeta.Pod) RolloutMetrics {
 	var m RolloutMetrics
 	ids := map[string]bool{}
+	// A pod that is being stopped is not meant to be ready. What it did
+	// counts, for as long as it was there. With a revision that is replaced
+	// that can be all of them.
+	stopping := !slices.ContainsFunc(pods, func(p *k8smeta.Pod) bool { return !p.Deleting })
 	for _, p := range pods {
 		ids["pod:"+p.UID] = true
-		m.Pods++
-		ready := true
-		for _, c := range p.Containers {
-			if !c.Init {
-				m.Restarts += c.Restarts
-				ready = ready && c.Ready
+		stays := stopping || !p.Deleting
+		if stays {
+			m.Pods++
+			ready := true
+			for _, c := range p.Containers {
+				if !c.Init {
+					m.Restarts += c.Restarts
+					ready = ready && c.Ready
+				}
 			}
-		}
-		if ready {
-			m.Ready++
+			if ready {
+				m.Ready++
+			}
 		}
 		e := v.Entities["pod:"+p.UID]
 		if e == nil {
 			continue
 		}
 		s := e.Stats
+		m.PodSeconds += v.observed(p, s)
 		for _, ep := range s.HTTP {
 			if ep.Role == "server" {
 				m.HTTPReq += ep.Count
@@ -182,11 +228,13 @@ func (v *View) groupMetrics(pods []*k8smeta.Pod) RolloutMetrics {
 			m.DNSLat.Add(d.Lat)
 		}
 		if sc := s.Sched; sc != nil {
-			m.CPUCores += v.CoresUsed(sc)
+			m.CPUSeconds += float64(sc.OnCPUNs) / 1e9
 			m.RunQ.Add(sc.RunQ)
 		}
 		if r := s.Res; r != nil {
-			m.MemBytes += r.MemCurrent
+			if stays {
+				m.MemBytes += r.MemCurrent
+			}
 			t := r.WorstThrottling()
 			m.Throttled += t.Throttled
 			m.Periods += t.Periods
@@ -213,8 +261,25 @@ func (v *View) groupMetrics(pods []*k8smeta.Pod) RolloutMetrics {
 	return m
 }
 
+// observed returns how many seconds of the window a pod was there: one that
+// was replaced early on has had less time to do something than the new one.
+func (v *View) observed(p *k8smeta.Pod, s *model.EntityStats) float64 {
+	if r := s.Res; r != nil && r.WallUs > 0 {
+		return min(float64(r.WallUs)/1e6, v.Seconds())
+	}
+	from, to := v.From, v.To
+	if p.Created.After(from) {
+		from = p.Created
+	}
+	if g := v.Meta.Gone[p.UID]; g != nil && g.At.Before(to) {
+		to = g.At
+	}
+	return max(to.Sub(from).Seconds(), 1)
+}
+
 func mergeMetrics(a, b RolloutMetrics) RolloutMetrics {
 	a.Pods += b.Pods
+	a.PodSeconds += b.PodSeconds
 	a.Ready += b.Ready
 	a.Restarts += b.Restarts
 	a.Crashes += b.Crashes
@@ -230,7 +295,7 @@ func mergeMetrics(a, b RolloutMetrics) RolloutMetrics {
 	a.DNSQueries += b.DNSQueries
 	a.DNSErrors += b.DNSErrors
 	a.DNSLat.Add(b.DNSLat)
-	a.CPUCores += b.CPUCores
+	a.CPUSeconds += b.CPUSeconds
 	a.MemBytes += b.MemBytes
 	a.RunQ.Add(b.RunQ)
 	a.Throttled += b.Throttled
@@ -247,6 +312,14 @@ func perPod(v float64, pods int) float64 {
 	return v / float64(pods)
 }
 
+// rate returns what one pod did in a second.
+func (m RolloutMetrics) rate(v float64) float64 {
+	if m.PodSeconds == 0 {
+		return 0
+	}
+	return v / m.PodSeconds
+}
+
 // perPodCount formats a per-pod count compactly (2, 2.5, 0.33).
 func perPodCount(v float64) string {
 	s := strconv.FormatFloat(math.Round(v*100)/100, 'f', 2, 64)
@@ -257,7 +330,7 @@ func perPodCount(v float64) string {
 	return s
 }
 
-func compare(o, n RolloutMetrics, v *View) []CompareRow {
+func compare(o, n RolloutMetrics) []CompareRow {
 	var rows []CompareRow
 	add := func(metric, old, nw string, bad bool, note string) {
 		rows = append(rows, CompareRow{metric, old, nw, bad, note})
@@ -276,26 +349,27 @@ func compare(o, n RolloutMetrics, v *View) []CompareRow {
 
 	oe, ne := ratio(float64(o.HTTP5xx), float64(o.HTTPReq)), ratio(float64(n.HTTP5xx), float64(n.HTTPReq))
 	if o.HTTPReq+n.HTTPReq > 0 {
-		add("HTTP requests/s per pod", oldS(Rate(perPod(v.PerSec(o.HTTPReq), o.Pods))), Rate(perPod(v.PerSec(n.HTTPReq), n.Pods)), false, "")
+		add("HTTP requests/s per pod", oldS(Rate(o.rate(float64(o.HTTPReq)))), Rate(n.rate(float64(n.HTTPReq))), false, "")
 		add("HTTP 5xx rate", oldS(Pct(oe)), Pct(ne), n.HTTPReq >= 10 && ne > 0.01 && ne > 2*oe, "")
 		add("HTTP p99 latency", oldS(Dur(o.HTTPLat.P99())), Dur(n.HTTPLat.P99()), worse(o.HTTPLat, n.HTTPLat, 1.5, 10e3), "")
 	}
 	add("outgoing RTT p99", oldS(Dur(o.OutRTT.P99())), Dur(n.OutRTT.P99()), worse(o.OutRTT, n.OutRTT, 3, 1e3), "network to dependencies")
 	add("outgoing connect p99", oldS(Dur(o.OutConnect.P99())), Dur(n.OutConnect.P99()), worse(o.OutConnect, n.OutConnect, 3, 1e3), "")
-	oRefused, nRefused := perPod(float64(o.Refused), o.Pods), perPod(float64(n.Refused), n.Pods)
-	add("refused connections", oldS(perPodCount(oRefused)), perPodCount(nRefused), n.Refused > 2 && nRefused > 2*oRefused, "per pod")
-	oTimeouts, nTimeouts := perPod(float64(o.Timeouts), o.Pods), perPod(float64(n.Timeouts), n.Pods)
-	add("connect timeouts", oldS(perPodCount(oTimeouts)), perPodCount(nTimeouts), n.Timeouts > 1 && nTimeouts > 2*oTimeouts, "per pod")
-	oRetrans, nRetrans := perPod(float64(o.Retrans), o.Pods), perPod(float64(n.Retrans), n.Pods)
-	add("retransmits/s", oldS(Rate(perPod(v.PerSec(o.Retrans), o.Pods))), Rate(perPod(v.PerSec(n.Retrans), n.Pods)),
-		n.Retrans > 20 && nRetrans > 3*oRetrans, "per pod")
+	oRefused, nRefused := 60*o.rate(float64(o.Refused)), 60*n.rate(float64(n.Refused))
+	add("refused connections", oldS(perPodCount(oRefused)), perPodCount(nRefused), n.Refused > 2 && nRefused > 2*oRefused, "per pod and minute")
+	oTimeouts, nTimeouts := 60*o.rate(float64(o.Timeouts)), 60*n.rate(float64(n.Timeouts))
+	add("connect timeouts", oldS(perPodCount(oTimeouts)), perPodCount(nTimeouts), n.Timeouts > 1 && nTimeouts > 2*oTimeouts, "per pod and minute")
+	oRetrans, nRetrans := o.rate(float64(o.Retrans)), n.rate(float64(n.Retrans))
+	// some are normal: without an old revision only many are bad
+	add("retransmits/s", oldS(Rate(oRetrans)), Rate(nRetrans),
+		n.Retrans > 20 && nRetrans > 3*oRetrans && (hasOld || nRetrans > 1), "per pod")
 	if o.DNSQueries+n.DNSQueries > 0 {
 		add("DNS failure rate", oldS(Pct(ratio(float64(o.DNSErrors), float64(o.DNSQueries)))), Pct(ratio(float64(n.DNSErrors), float64(n.DNSQueries))),
 			n.DNSErrors > 2 && ratio(float64(n.DNSErrors), float64(n.DNSQueries)) > 2*ratio(float64(o.DNSErrors), float64(o.DNSQueries))+0.01, "")
 		add("DNS p99", oldS(Dur(o.DNSLat.P99())), Dur(n.DNSLat.P99()), worse(o.DNSLat, n.DNSLat, 3, 10e3), "")
 	}
-	add("CPU cores per pod", oldS(fmt.Sprintf("%.3f", perPod(o.CPUCores, o.Pods))), fmt.Sprintf("%.3f", perPod(n.CPUCores, n.Pods)),
-		hasOld && perPod(n.CPUCores, n.Pods) > 1.5*perPod(o.CPUCores, o.Pods) && perPod(n.CPUCores, n.Pods) > 0.05, "")
+	oCPU, nCPU := o.rate(o.CPUSeconds), n.rate(n.CPUSeconds)
+	add("CPU cores per pod", oldS(fmt.Sprintf("%.3f", oCPU)), fmt.Sprintf("%.3f", nCPU), hasOld && nCPU > 1.5*oCPU && nCPU > 0.05, "")
 	add("memory per pod", oldS(Bytes(perPod(float64(o.MemBytes), o.Pods))), Bytes(perPod(float64(n.MemBytes), n.Pods)),
 		hasOld && perPod(float64(n.MemBytes), n.Pods) > 1.5*perPod(float64(o.MemBytes), o.Pods) && n.MemBytes > 64<<20, "")
 	add("CPU run queue p99", oldS(Dur(o.RunQ.P99())), Dur(n.RunQ.P99()), worse(o.RunQ, n.RunQ, 3, 10e3), "")

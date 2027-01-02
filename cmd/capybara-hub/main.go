@@ -54,6 +54,12 @@ func main() {
 		return
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	token := strings.TrimSpace(os.Getenv("CAPYBARA_TOKEN"))
+	// the chart sets this: an empty Secret must not open the API to everybody
+	if token == "" && os.Getenv("CAPYBARA_REQUIRE_TOKEN") == "true" {
+		log.Error("the API token is empty: put one into the Secret, or turn authentication off (auth.enabled=false)")
+		os.Exit(1)
+	}
 	cfg, err := restConfig(*kubeconfig)
 	if err != nil {
 		log.Error("kubernetes config", "err", err)
@@ -67,7 +73,7 @@ func main() {
 	}
 	h, err := hub.New(hub.Config{
 		AgentNamespace: *agentNS, AgentSelector: *agentSelector, AgentPort: *agentPort,
-		Token: strings.TrimSpace(os.Getenv("CAPYBARA_TOKEN")), ClusterDomain: *clusterDomain,
+		Token: token, ClusterDomain: *clusterDomain,
 		Concurrency: *concurrency, AgentTimeout: *agentTimeout, CacheTTL: *cacheTTL,
 		MetaRefresh: *metaRefresh, DefaultTop: *defaultTop,
 	}, cs, log)
@@ -85,7 +91,7 @@ func main() {
 		}
 	}()
 	log.Info("capybara-hub starting", "version", version, "listen", *listen, "agents", *agentNS+"/"+*agentSelector,
-		"auth", os.Getenv("CAPYBARA_TOKEN") != "")
+		"auth", token != "")
 	start := time.Now()
 	if err := h.Start(ctx); err != nil {
 		log.Error("hub", "err", err)

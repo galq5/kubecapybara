@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 )
@@ -27,6 +28,12 @@ func TestParsePath(t *testing.T) {
 			"8b5a2c1e-1234-4abc-9def-0123456789ab", "",
 			"/kubepods/besteffort/pod8b5a2c1e-1234-4abc-9def-0123456789ab",
 		},
+		{ // a static pod
+			"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0123456789abcdef0123456789abcdef.slice/cri-containerd-" + hex64 + ".scope",
+			"0123456789abcdef0123456789abcdef", hex64,
+			"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0123456789abcdef0123456789abcdef.slice",
+		},
+		{"/system.slice/pod" + hex64 + ".scope", "", "", ""},
 		{"/system.slice/kubelet.service", "", "", ""},
 	}
 	for _, c := range cases {
@@ -109,7 +116,7 @@ func TestLookupRemembersRemovedCgroups(t *testing.T) {
 // Many ids nobody knows must not cost a walk of the hierarchy each.
 func TestUnknownIDsShareAScanBudget(t *testing.T) {
 	r := NewResolver(t.TempDir())
-	for i := 0; i < 500; i++ {
+	for i := 0; i < 200; i++ {
 		r.Lookup(1<<60 + uint64(i))
 	}
 	r.mu.RLock()
@@ -143,4 +150,44 @@ func TestLookupPIDNeedsNoScan(t *testing.T) {
 			t.Fatalf("not remembered: %s", e)
 		}
 	}
+}
+
+// A container that starts while another one causes a scan is not forgotten
+// again by that scan.
+func TestLookupPIDDuringAScan(t *testing.T) {
+	root, proc := t.TempDir(), t.TempDir()
+	mkdir := func(p string) {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 200; i++ {
+		mkdir(filepath.Join(root, "z", fmt.Sprint(i)))
+	}
+	mkdir(filepath.Join(proc, "42"))
+	r := NewResolver(root)
+	var stop atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			r.Scan()
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		uid := fmt.Sprintf("8b5a2c1e-1234-4abc-9def-%012x", i)
+		rel := "/kubepods/pod" + uid // walked before /z
+		mkdir(filepath.Join(root, rel))
+		if err := os.WriteFile(filepath.Join(proc, "42", "cgroup"), []byte("0::"+rel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r.LookupPID(ino(t, filepath.Join(root, rel)), proc, 42)
+		for j := 0; j < 100; j++ {
+			if r.Pods()[uid] == "" {
+				t.Fatalf("pod %d is gone", i)
+			}
+		}
+	}
+	stop.Store(true)
+	<-done
 }

@@ -7,20 +7,23 @@ Install the CLI (kubectl plugin) from the GitHub release or with `make install-c
   kubectl capybara {{- if ne .Release.Namespace "capybara" }} --agent-namespace {{ .Release.Namespace }}{{ end }}{{- if ne (int .Values.agent.port) 9876 }} --agent-port {{ .Values.agent.port }}{{ end }} nodes     # which collectors run on each node
   kubectl capybara {{- if ne .Release.Namespace "capybara" }} --agent-namespace {{ .Release.Namespace }}{{ end }}{{- if ne (int .Values.agent.port) 9876 }} --agent-port {{ .Values.agent.port }}{{ end }} doctor    # what is wrong right now
   kubectl capybara {{- if ne .Release.Namespace "capybara" }} --agent-namespace {{ .Release.Namespace }}{{ end }}{{- if ne (int .Values.agent.port) 9876 }} --agent-port {{ .Values.agent.port }}{{ end }}           # interactive dashboard
-{{- if not .Values.namespace.create }}
 
 The agent is privileged. If Pod Security Admission is enforced, label the namespace:
 
   kubectl label ns {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged
-{{- end }}
 {{- if and .Values.rbac.create (not (or .Values.rbac.viewers.groups .Values.rbac.viewers.users .Values.rbac.viewers.serviceAccounts)) }}
 
 No CLI users were bound. Grant access with --set rbac.viewers.groups={your-group}
 (roles: {{ include "capybara.fullname" . }}-viewer, {{ include "capybara.fullname" . }}-agent-proxy).
 {{- end }}
-{{- if and .Values.auth.enabled (ne .Values.auth.secretName "capybara-agent-token") }}
+{{- $secret := include "capybara.tokenSecret" . }}
+{{- if and .Values.auth.enabled (ne $secret "capybara-agent-token") }}
 
-The agent token lives in secret {{ .Values.auth.secretName }}: pass --agent-token-secret {{ .Values.auth.secretName }}.
+The agent token lives in secret {{ $secret }}: pass --agent-token-secret {{ $secret }}.
+{{- end }}
+{{- if and .Values.auth.enabled .Values.auth.existingSecret (not (include "capybara.token" .)) }}
+
+WARNING: there is no key "token" in secret {{ $secret }}: the agents do not start without it.
 {{- end }}
 {{- if not .Values.auth.enabled }}
 
@@ -33,6 +36,7 @@ HTTP tracing (--l7) is enabled: it hooks every read/write syscall on the nodes.
 {{- end }}
 {{- if .Values.hub.enabled }}
 
-capybara-hub is enabled: kubectl capybara uses it automatically (--hub=off to bypass).
+capybara-hub is enabled: kubectl capybara uses it automatically (--hub=off to bypass,
+which the users in rbac.viewers are not allowed to).
 For big clusters, scope what you download: kubectl capybara -n <namespace> or --top 200.
 {{- end }}

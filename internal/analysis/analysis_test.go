@@ -31,6 +31,7 @@ func fixture(t *testing.T) ([]*model.Snapshot, *k8smeta.Meta) {
 			"pay-old": {UID: "pay-old", Namespace: "shop", Name: "payments-old", Node: "node-b", IP: "10.0.2.20",
 				Labels: map[string]string{"app": "payments", "pod-template-hash": "p1"}, OwnerKind: "ReplicaSet", OwnerName: "payments-p1",
 				TemplateHash: "p1", Workload: "Deployment/payments", Phase: "Running", Created: now.Add(-time.Hour),
+				Conditions: map[string]time.Time{"Ready": now.Add(-time.Hour)},
 				Containers: []k8smeta.Container{{Name: "app", Ports: []int32{8080}, Ready: true}}},
 			"pay-new": {UID: "pay-new", Namespace: "shop", Name: "payments-new", Node: "node-b", IP: "10.0.2.21",
 				Labels: map[string]string{"app": "payments", "pod-template-hash": "p2"}, OwnerKind: "ReplicaSet", OwnerName: "payments-p2",
@@ -287,7 +288,6 @@ func TestStartupPhasesAfterRestart(t *testing.T) {
 // old ReplicaSet's totals, and a larger new revision must not look worse just
 // because it has more pods.
 func TestRolloutComparesPerPodCounts(t *testing.T) {
-	v := &View{From: time.Now().Add(-time.Minute), To: time.Now()}
 	row := func(rows []CompareRow, metric string) CompareRow {
 		for _, r := range rows {
 			if r.Metric == metric {
@@ -302,17 +302,17 @@ func TestRolloutComparesPerPodCounts(t *testing.T) {
 		oldM, newM   RolloutMetrics
 		wantEarlyBad bool
 	}{
-		{"restarts", RolloutMetrics{Pods: 9, Restarts: 2}, RolloutMetrics{Pods: 1, Restarts: 1}, true},
-		{"refused connections", RolloutMetrics{Pods: 9, Refused: 18}, RolloutMetrics{Pods: 1, Refused: 5}, true},
-		{"connect timeouts", RolloutMetrics{Pods: 9, Timeouts: 18}, RolloutMetrics{Pods: 1, Timeouts: 5}, true},
-		{"retransmits/s", RolloutMetrics{Pods: 9, Retrans: 90}, RolloutMetrics{Pods: 1, Retrans: 35}, true},
+		{"restarts", RolloutMetrics{Pods: 9, PodSeconds: 540, Restarts: 2}, RolloutMetrics{Pods: 1, PodSeconds: 60, Restarts: 1}, true},
+		{"refused connections", RolloutMetrics{Pods: 9, PodSeconds: 540, Refused: 18}, RolloutMetrics{Pods: 1, PodSeconds: 60, Refused: 5}, true},
+		{"connect timeouts", RolloutMetrics{Pods: 9, PodSeconds: 540, Timeouts: 18}, RolloutMetrics{Pods: 1, PodSeconds: 60, Timeouts: 5}, true},
+		{"retransmits/s", RolloutMetrics{Pods: 9, PodSeconds: 540, Retrans: 90}, RolloutMetrics{Pods: 1, PodSeconds: 60, Retrans: 35}, true},
 	}
 	for _, tc := range cases {
-		if r := row(compare(tc.oldM, tc.newM, v), tc.metric); r.Bad != tc.wantEarlyBad {
+		if r := row(compare(tc.oldM, tc.newM), tc.metric); r.Bad != tc.wantEarlyBad {
 			t.Errorf("%s: early canary bad=%v, want %v (%+v)", tc.metric, r.Bad, tc.wantEarlyBad, r)
 		}
 		// late rollout: old is the small group, new the large one
-		oldLate, newLate := RolloutMetrics{Pods: 1}, RolloutMetrics{Pods: 9}
+		oldLate, newLate := RolloutMetrics{Pods: 1, PodSeconds: 60}, RolloutMetrics{Pods: 9, PodSeconds: 540}
 		switch tc.metric {
 		case "restarts":
 			oldLate.Restarts, newLate.Restarts = 5, 9
@@ -323,15 +323,15 @@ func TestRolloutComparesPerPodCounts(t *testing.T) {
 		case "retransmits/s":
 			oldLate.Retrans, newLate.Retrans = 35, 108
 		}
-		if r := row(compare(oldLate, newLate, v), tc.metric); r.Bad {
+		if r := row(compare(oldLate, newLate), tc.metric); r.Bad {
 			t.Errorf("%s: larger new revision falsely worse: %+v", tc.metric, r)
 		}
 	}
 	// A larger new ReplicaSet with the same per-pod problem must still flag:
 	// the >20 retransmit floor is a total-count floor, not per pod.
-	old9 := RolloutMetrics{Pods: 9, Retrans: 9}
-	new9 := RolloutMetrics{Pods: 9, Retrans: 36}
-	if r := row(compare(old9, new9, v), "retransmits/s"); !r.Bad {
+	old9 := RolloutMetrics{Pods: 9, PodSeconds: 540, Retrans: 9}
+	new9 := RolloutMetrics{Pods: 9, PodSeconds: 540, Retrans: 36}
+	if r := row(compare(old9, new9), "retransmits/s"); !r.Bad {
 		t.Fatalf("per-pod retransmit increase across equal groups not flagged: %+v", r)
 	}
 }
@@ -359,5 +359,110 @@ func TestStartupFailedDNSCountsLatencyOnce(t *testing.T) {
 	}
 	if !strings.Contains(advice, "(150ms spent in DNS)") {
 		t.Fatalf("DNS latency counted wrong: %q", advice)
+	}
+}
+
+// "Did my deploy break anything" is asked when the old pods are deleted
+// already: they are compared with by what they did before.
+func TestRolloutAfterTheOldPodsAreDeleted(t *testing.T) {
+	snaps, before := fixture(t)
+	_, meta := fixture(t)
+	delete(meta.Pods, "pay-old")
+	meta.Index()
+
+	rep, err := Rollout(Build(snaps, meta, Options{}), "shop", "payments")
+	if err != nil || len(rep.Groups) != 1 {
+		t.Fatalf("without the deleted pods: %v %+v", err, rep)
+	}
+	meta.KeepGone(before, time.Hour)
+	v := Build(snaps, meta, Options{})
+	rep, err = Rollout(v, "shop", "payments")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Groups) != 2 || !rep.Groups[1].Gone || rep.Groups[1].Revision != "1" || rep.Groups[1].M.HTTPReq == 0 {
+		t.Fatalf("groups %+v", rep.Groups)
+	}
+	if rep.Healthy || rep.Rows[0].Old != "deleted" || rep.Rows[1].Old == "-" {
+		t.Errorf("rows %+v", rep.Rows)
+	}
+
+	// what they served counts for the objectives of the Service and workload
+	for _, s := range []SLO{{Service: "shop/payments", Availability: 99}, {Workload: "shop/Deployment/payments", Availability: 99}} {
+		n, _, _ := sloTraffic(v, s)
+		if want := rep.Groups[0].M.HTTPReq + rep.Groups[1].M.HTTPReq; n != want {
+			t.Errorf("%+v: %d requests, want %d", s, n, want)
+		}
+	}
+}
+
+// The old pods were only there for a part of the window: that the new ones
+// did more in the rest of it does not make them worse.
+func TestRolloutOfPodsReplacedEarly(t *testing.T) {
+	to := time.Now()
+	from := to.Add(-15 * time.Minute)
+	pod := func(uid, hash string, created time.Time) *k8smeta.Pod {
+		return &k8smeta.Pod{UID: uid, Namespace: "shop", Name: uid, IP: uid, Workload: "Deployment/web", TemplateHash: hash, Created: created}
+	}
+	stats := func(secs uint64, sampled bool) *model.EntityStats {
+		e := &model.EntityStats{Sched: &model.SchedStats{OnCPUNs: secs * 5e8}}
+		if sampled {
+			e.Res = &model.Resources{WallUs: secs * 1e6}
+		}
+		return e
+	}
+	meta := &k8smeta.Meta{
+		Pods: map[string]*k8smeta.Pod{"new": pod("new", "2", from.Add(2*time.Minute))},
+		Gone: map[string]*k8smeta.GonePod{"old": {Pod: pod("old", "1", from.Add(-time.Hour)), At: from.Add(2 * time.Minute)}},
+		ReplicaSets: map[string]*k8smeta.ReplicaSet{
+			"shop/web-1": {Namespace: "shop", Name: "web-1", Deployment: "web", Revision: "1", Hash: "1"},
+			"shop/web-2": {Namespace: "shop", Name: "web-2", Deployment: "web", Revision: "2", Hash: "2"},
+		},
+	}
+	meta.Index()
+	for _, sampled := range []bool{true, false} {
+		rep, err := Rollout(Build([]*model.Snapshot{{Node: "n", From: from, To: to,
+			Entities: map[string]*model.EntityStats{"pod:old": stats(120, sampled), "pod:new": stats(780, sampled)},
+			Pairs: []*model.Pair{
+				{Client: "old", Server: "1.1.1.1", Port: 443, Side: "client", Owner: "pod:old", Refused: 4, Retrans: 20},
+				{Client: "new", Server: "1.1.1.1", Port: 443, Side: "client", Owner: "pod:new", Refused: 26, Retrans: 130},
+			}}}, meta, Options{}), "shop", "web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Healthy {
+			t.Errorf("sampled %v: %s %+v", sampled, rep.Verdict, rep.Rows)
+		}
+		for _, r := range rep.Rows {
+			if r.Metric == "CPU cores per pod" && (r.Old != "0.500" || r.New != "0.500") {
+				t.Errorf("sampled %v: %+v", sampled, r)
+			}
+			if r.Metric == "refused connections" && (r.Old != "2" || r.New != "2") {
+				t.Errorf("sampled %v: %+v", sampled, r)
+			}
+		}
+	}
+}
+
+// What is not among the busiest connections of the baseline may have been
+// there: it is neither new nor a storm.
+func TestTruncatedBaseline(t *testing.T) {
+	snaps, meta := fixture(t)
+	cur := Build(snaps, meta, Options{})
+	empty := &model.Snapshot{Node: "n1", From: cur.From.Add(-time.Hour), To: cur.From}
+	isNew := func() bool {
+		for _, f := range Regressions(cur, Build([]*model.Snapshot{empty}, meta, Options{})) {
+			if strings.Contains(f.Title, "new dependency") {
+				return true
+			}
+		}
+		return false
+	}
+	if !isNew() {
+		t.Error("new dependencies not found")
+	}
+	empty.Truncated = true
+	if isNew() {
+		t.Error("new dependencies from a baseline that holds only some connections")
 	}
 }

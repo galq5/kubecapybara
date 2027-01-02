@@ -41,7 +41,8 @@ Installed in another namespace? Pass `--agent-namespace <ns>` to the CLI.
 
 | Value | Default | What it does |
 |---|---|---|
-| `rbac.viewers.groups` | `[]` | Groups that may use `kubectl capybara` |
+| `rbac.viewers.groups` | `[]` | Groups that may use `kubectl capybara`; without the hub this includes `pods/proxy` in the namespace |
+| `auth.existingSecret` | `""` | Secret with the API token (key `token`); needed with Argo CD and `helm template`, which would make a new token each time |
 | `agent.l7` | `false` | HTTP/1.x and plaintext Postgres, MySQL and Redis tracing |
 | `agent.files` | `false` | Slow file operations |
 | `agent.voip.enabled` | `false` | SIP signalling and RTP media quality |
@@ -59,7 +60,7 @@ for every option.
 
 ```bash
 helm upgrade capybara oci://ghcr.io/galq5/charts/kubecapybara \
-  --namespace capybara --reuse-values
+  --namespace capybara --reset-then-reuse-values
 helm uninstall capybara --namespace capybara
 ```
 

@@ -345,3 +345,91 @@ func TestNodeReportsBothEndpoints(t *testing.T) {
 		}
 	}
 }
+
+// Memory that grows while a process starts is no leak: it levels off. A
+// straight line fits the samples of both.
+func TestOOMRiskIgnoresStartup(t *testing.T) {
+	now := time.Now()
+	for name, c := range map[string]struct {
+		n    int
+		mem  func(i int) int // MiB, every 5s
+		want int
+	}{
+		"start of a database": {36, func(i int) int { return min(40+i*20, 400) + i/4 }, 0},
+		"first minute":        {12, func(i int) int { return 40 + i*20 }, 0},
+		"leak":                {36, func(i int) int { return 40 + i*12 }, 1},
+		"leak after a start":  {36, func(i int) int { return min(40+i*20, 200) + i*8 }, 1},
+	} {
+		snaps, meta := fixture(t)
+		var ser []model.ResourceSample
+		for i := 0; i < c.n; i++ {
+			ser = append(ser, model.ResourceSample{Time: now.Add(time.Duration(i-c.n) * 5 * time.Second), MemCurrent: uint64(c.mem(i)) << 20, MemMax: 512 << 20})
+		}
+		snaps[1].Series = map[string][]model.ResourceSample{"pod:pay-new": ser}
+		if r := OOMRisks(Build(snaps, meta, Options{})); len(r) != c.want {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
+// Requests that wait for something to happen are not slow, and the errors of
+// requests that only ask what the server supports are not failures.
+func TestStatementsThatWaitOrProbe(t *testing.T) {
+	slow := func(proto, q string) *model.DBQuery {
+		d := &model.DBQuery{Proto: proto, Query: q, Count: 100}
+		for i := 0; i < 100; i++ {
+			d.Lat.Observe(5e6)
+		}
+		return d
+	}
+	failing := func(q string) *model.DBQuery {
+		return &model.DBQuery{Proto: "redis", Query: q, Count: 100, Errors: 100, ErrorKinds: map[string]uint64{"ERR": 100}}
+	}
+	for _, c := range []struct {
+		q    *model.DBQuery
+		want int
+	}{
+		{slow("kafka", "Fetch (long poll) client=c1"), 0},
+		{slow("kafka", "JoinGroup client=c1"), 0},
+		{slow("kafka", "Produce client=c1"), 1},
+		{slow("redis", "BRPOP"), 0},
+		{slow("redis", "GET"), 1},
+		{slow("mongodb", "hello 1"), 0},
+		{slow("mongodb", "find orders"), 1},
+		{failing("CLIENT SETINFO"), 0},
+		{failing("HELLO"), 0},
+		{failing("INCR"), 1},
+	} {
+		snaps, meta := fixture(t)
+		snaps[1].Entities["pod:pay-new"].DB = map[string]*model.DBQuery{"q": c.q}
+		if fs := ruleDB(Build(snaps, meta, Options{})); len(fs) != c.want {
+			t.Errorf("%s %s: %+v", c.q.Proto, c.q.Query, fs)
+		}
+	}
+}
+
+// With the default window of a minute the older samples make the forecast.
+func TestOOMRiskOfAShortWindow(t *testing.T) {
+	now := time.Now()
+	sample := func(ago time.Duration) model.ResourceSample { // 2 MiB every 5s
+		return model.ResourceSample{Time: now.Add(-ago), MemCurrent: (700 - uint64(ago/(5*time.Second))*2) << 20, MemMax: 1 << 30}
+	}
+	s := &model.Snapshot{Node: "a", From: now.Add(-time.Minute), To: now, Series: map[string][]model.ResourceSample{}, MemTrend: map[string][]model.ResourceSample{}}
+	for d := 55 * time.Second; d >= 0; d -= 5 * time.Second {
+		s.Series["pod:x"] = append(s.Series["pod:x"], sample(d))
+	}
+	if r := OOMRisks(Build([]*model.Snapshot{s}, nil, Options{})); len(r) != 0 {
+		t.Fatalf("a minute is enough: %+v", r)
+	}
+	for d := 9 * time.Minute; d > time.Minute; d -= 30 * time.Second {
+		s.MemTrend["pod:x"] = append(s.MemTrend["pod:x"], sample(d))
+	}
+	v := Build([]*model.Snapshot{s}, nil, Options{})
+	r := OOMRisks(v)
+	if len(r) != 1 || r[0].ETA < 12*time.Minute || r[0].ETA > 15*time.Minute {
+		t.Errorf("%+v", r)
+	}
+	if n := len(v.Series["pod:x"]); n != 12 {
+		t.Errorf("%d samples in the window", n)
+	}
+}

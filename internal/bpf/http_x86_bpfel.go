@@ -33,6 +33,13 @@ type HttpHttpEvent struct {
 	Resp      [16]int8
 }
 
+type HttpMuxConn struct {
+	_     structs.HostLayout
+	Sock  uint32
+	Size  uint32
+	Proto uint32
+}
+
 type HttpMuxKey struct {
 	_     structs.HostLayout
 	Tgid  uint32
@@ -47,7 +54,8 @@ type HttpPendingReq struct {
 	Role  uint8
 	Proto uint8
 	Off   uint8
-	Pad   [5]uint8
+	Pad   uint8
+	Sock  uint32
 	Req   [96]int8
 }
 
@@ -63,6 +71,7 @@ type HttpReadArgs struct {
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	HttpMapHttpEvents       = "http_events"
+	HttpMapMuxConns         = "mux_conns"
 	HttpMapPending          = "pending"
 	HttpMapPendingMux       = "pending_mux"
 	HttpMapReads            = "reads"
@@ -133,6 +142,7 @@ type HttpProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type HttpMapSpecs struct {
 	HttpEvents *ebpf.MapSpec `ebpf:"http_events"`
+	MuxConns   *ebpf.MapSpec `ebpf:"mux_conns"`
 	Pending    *ebpf.MapSpec `ebpf:"pending"`
 	PendingMux *ebpf.MapSpec `ebpf:"pending_mux"`
 	Reads      *ebpf.MapSpec `ebpf:"reads"`
@@ -167,6 +177,7 @@ func (o *HttpObjects) Close() error {
 // It can be passed to LoadHttpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type HttpMaps struct {
 	HttpEvents *ebpf.Map `ebpf:"http_events"`
+	MuxConns   *ebpf.Map `ebpf:"mux_conns"`
 	Pending    *ebpf.Map `ebpf:"pending"`
 	PendingMux *ebpf.Map `ebpf:"pending_mux"`
 	Reads      *ebpf.Map `ebpf:"reads"`
@@ -176,6 +187,7 @@ type HttpMaps struct {
 func (m *HttpMaps) Close() error {
 	return _HttpClose(
 		m.HttpEvents,
+		m.MuxConns,
 		m.Pending,
 		m.PendingMux,
 		m.Reads,

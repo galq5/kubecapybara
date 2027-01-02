@@ -4,13 +4,16 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +37,9 @@ const (
 	labelRule     = "capybara.dev/rule"
 	labelSeverity = "capybara.dev/severity"
 
+	// annNotify lists who was not told yet that a finding is in its state.
+	annNotify = "capybara.dev/notify"
+
 	stateActive   = "Active"
 	stateResolved = "Resolved"
 )
@@ -55,19 +61,15 @@ type Config struct {
 
 // Controller reconciles findings.
 type Controller struct {
-	cfg      Config
-	src      client.Source
-	dyn      dynamic.Interface
-	notifier Notifier
-	log      *slog.Logger
-	now      func() time.Time
-	instance string
-	lastMeta *k8smeta.Meta
+	cfg       Config
+	src       client.Source
+	dyn       dynamic.Interface
+	notifiers map[string]Notifier // by the name annNotify has for them
+	log       *slog.Logger
+	now       func() time.Time
+	instance  string
+	lastMeta  *k8smeta.Meta
 }
-
-// keepGone is how long deleted pods keep their name: agents report on them
-// until the end of the window.
-const keepGone = time.Hour
 
 // New creates a controller.
 func New(cfg Config, src client.Source, dyn dynamic.Interface, n Notifier, log *slog.Logger) *Controller {
@@ -77,14 +79,27 @@ func New(cfg Config, src client.Source, dyn dynamic.Interface, n Notifier, log *
 	if cfg.KeepResolved == 0 {
 		cfg.KeepResolved = time.Hour
 	}
-	if n == nil {
-		n = Multi{}
-	}
 	if cfg.Instance == "" {
 		cfg.Instance = cfg.Namespace
 	}
 	id := sha256.Sum256([]byte(cfg.Instance))
-	return &Controller{instance: fmt.Sprintf("%x", id[:16]), cfg: cfg, src: src, dyn: dyn, notifier: n, log: log, now: time.Now}
+	c := &Controller{instance: fmt.Sprintf("%x", id[:16]), cfg: cfg, src: src, dyn: dyn, notifiers: map[string]Notifier{}, log: log, now: time.Now}
+	all, ok := n.(Multi)
+	if !ok && n != nil {
+		all = Multi{n}
+	}
+	for _, x := range all {
+		base := "notifier"
+		if w, ok := x.(*Webhook); ok {
+			base = w.name()
+		}
+		name := base
+		for i := 2; c.notifiers[name] != nil; i++ {
+			name = fmt.Sprintf("%s-%d", base, i)
+		}
+		c.notifiers[name] = x
+	}
+	return c
 }
 
 // Run reconciles every Interval until ctx is cancelled.
@@ -163,7 +178,7 @@ func (c *Controller) runOnce(ctx context.Context, quiet bool) error {
 		return err
 	}
 	if meta != nil {
-		meta.KeepGone(c.lastMeta, keepGone)
+		meta.KeepGone(c.lastMeta, k8smeta.GoneFor)
 		c.lastMeta = meta
 	}
 	v := analysis.Build(snaps, meta, c.cfg.Options)
@@ -179,7 +194,61 @@ func (c *Controller) runOnce(ctx context.Context, quiet bool) error {
 			}
 		}
 	}
-	return c.reconcile(ctx, analysis.DoctorWith(v, base, c.cfg.SLOs), len(errs) == 0)
+	return c.reconcile(ctx, analysis.DoctorWith(v, base, c.cfg.SLOs), gapOf(errs))
+}
+
+// gap is what the agents sent no data about.
+type gap struct {
+	all   bool            // not known which nodes are missing
+	nodes map[string]bool // missing nodes
+}
+
+func gapOf(errs []error) gap {
+	g := gap{nodes: map[string]bool{}}
+	for _, err := range errs {
+		if e := (*client.NodeError)(nil); errors.As(err, &e) && e.Node != "" {
+			g.nodes[e.Node] = true
+		} else {
+			g.all = true
+		}
+	}
+	return g
+}
+
+// hides reports whether the gap can be why a finding is not seen any more:
+// something it is about, or another pod of the same workload, is there.
+func (g gap) hides(obj *unstructured.Unstructured, meta *k8smeta.Meta) bool {
+	if g.all || len(g.nodes) == 0 {
+		return g.all
+	}
+	subjects, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "subjects")
+	known := false
+	for _, id := range subjects {
+		if n, ok := strings.CutPrefix(id, "node:"); ok {
+			known = true
+			if g.nodes[n] {
+				return true
+			}
+		}
+		uid, ok := strings.CutPrefix(id, "pod:")
+		if !ok || meta == nil {
+			continue
+		}
+		p := meta.Pod(uid)
+		if p == nil {
+			continue
+		}
+		known = true
+		for _, q := range meta.Pods {
+			if q.Namespace == p.Namespace && q.Workload == p.Workload && g.nodes[q.Node] {
+				return true
+			}
+		}
+		if g.nodes[p.Node] {
+			return true
+		}
+	}
+	return !known
 }
 
 var nonName = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -231,11 +300,13 @@ func (c *Controller) spec(f analysis.Finding, subject string) map[string]any {
 // Reconcile creates/updates objects for current findings and resolves or
 // deletes the ones that went away.
 func (c *Controller) Reconcile(ctx context.Context, findings []analysis.Finding) error {
-	return c.reconcile(ctx, findings, true)
+	return c.reconcile(ctx, findings, gap{})
 }
 
 // Incomplete telemetry may create findings, but cannot establish recovery.
-func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding, complete bool) error {
+// Who is to be told is stored with the change of state, and only then told:
+// what fails is repeated at the next round, also after a restart.
+func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding, missing gap) error {
 	now := c.now().UTC()
 	ts := now.Format(time.RFC3339)
 	seen := map[string]bool{}
@@ -259,11 +330,10 @@ func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding,
 				"spec":   c.spec(f, subject),
 				"status": map[string]any{"state": stateActive, "firstSeen": ts, "lastSeen": ts, "occurrences": int64(1)},
 			}}
+			c.owe(obj)
 			if _, err := res.Create(ctx, obj, metav1.CreateOptions{}); err != nil {
 				c.log.Warn("create finding", "name", name, "err", err)
-				continue
 			}
-			c.notify(ctx, "firing", ns, name, f)
 		case err != nil:
 			c.log.Warn("get finding", "name", name, "err", err)
 		default:
@@ -285,12 +355,11 @@ func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding,
 			labels[labelManaged] = "true"
 			labels[labelSeverity] = strings.ToLower(f.Severity.String())
 			cur.SetLabels(labels)
+			if reopened == stateResolved {
+				c.owe(cur)
+			}
 			if _, err := res.Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
 				c.log.Warn("update finding", "name", name, "err", err)
-				continue
-			}
-			if reopened == stateResolved {
-				c.notify(ctx, "firing", ns, name, f)
 			}
 		}
 	}
@@ -300,12 +369,16 @@ func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding,
 		return err
 	}
 	held := 0
+	var untold []*unstructured.Unstructured
 	for i := range list.Items {
 		obj := &list.Items[i]
 		if obj.GetLabels()[labelInstance] != c.instance {
 			continue
 		}
 		key := obj.GetNamespace() + "/" + obj.GetName()
+		if obj.GetAnnotations()[annNotify] != "" {
+			untold = append(untold, obj)
+		}
 		if seen[key] {
 			continue
 		}
@@ -318,17 +391,23 @@ func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding,
 			if err != nil || now.Sub(lt) < c.cfg.ResolveAfter {
 				continue
 			}
-			if !complete {
+			if missing.hides(obj, c.lastMeta) {
 				held++
 				continue
 			}
+			told := obj.GetAnnotations()[annNotify] == ""
 			_ = unstructured.SetNestedField(obj.Object, stateResolved, "status", "state")
 			_ = unstructured.SetNestedField(obj.Object, ts, "status", "resolvedAt")
-			if _, err := res.Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+			c.owe(obj)
+			stored, err := res.Update(ctx, obj, metav1.UpdateOptions{})
+			if err != nil {
 				c.log.Warn("resolve finding", "name", key, "err", err)
 				continue
 			}
-			c.notify(ctx, "resolved", obj.GetNamespace(), obj.GetName(), findingOf(obj))
+			*obj = *stored
+			if told && obj.GetAnnotations()[annNotify] != "" {
+				untold = append(untold, obj)
+			}
 		case stateResolved:
 			at, _, _ := unstructured.NestedString(obj.Object, "status", "resolvedAt")
 			rt, err := time.Parse(time.RFC3339, at)
@@ -342,7 +421,70 @@ func (c *Controller) reconcile(ctx context.Context, findings []analysis.Finding,
 	if held > 0 {
 		c.log.Warn("not resolving findings: some agents returned no data", "findings", held)
 	}
+	c.tell(ctx, untold)
 	return nil
+}
+
+// owe notes that everybody is to be told about the new state of a finding.
+func (c *Controller) owe(obj *unstructured.Unstructured) {
+	setNotify(obj, slices.Sorted(maps.Keys(c.notifiers)))
+}
+
+func setNotify(obj *unstructured.Unstructured, names []string) {
+	ann := obj.GetAnnotations()
+	delete(ann, annNotify)
+	if len(names) > 0 {
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[annNotify] = strings.Join(names, ",")
+	}
+	obj.SetAnnotations(ann)
+}
+
+// giveUpAfter is how many deliveries may fail in a round before the rest
+// waits for the next one: each can take seconds.
+const giveUpAfter = 3
+
+// tell sends the notifications that are due, the most severe first, and
+// stores who got them.
+func (c *Controller) tell(ctx context.Context, objs []*unstructured.Unstructured) {
+	slices.SortStableFunc(objs, func(a, b *unstructured.Unstructured) int {
+		return cmp.Compare(findingOf(b).Severity, findingOf(a).Severity)
+	})
+	failed, lastErr := map[string]int{}, map[string]error{}
+	for _, obj := range objs {
+		event := "firing"
+		if state, _, _ := unstructured.NestedString(obj.Object, "status", "state"); state == stateResolved {
+			event = "resolved"
+		}
+		due := strings.Split(obj.GetAnnotations()[annNotify], ",")
+		var left []string
+		for _, name := range due {
+			n := c.notifiers[name]
+			if n == nil {
+				continue // not configured any more
+			}
+			if failed[name] >= giveUpAfter {
+				left = append(left, name)
+				continue
+			}
+			if err := c.notify(ctx, n, event, obj.GetNamespace(), obj.GetName(), findingOf(obj)); err != nil {
+				left, lastErr[name] = append(left, name), err
+				failed[name]++
+			}
+		}
+		if len(left) == len(due) {
+			continue
+		}
+		setNotify(obj, left)
+		if _, err := c.dyn.Resource(GVR).Namespace(obj.GetNamespace()).Update(ctx, obj, metav1.UpdateOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			c.log.Warn("update finding", "name", obj.GetName(), "err", err)
+		}
+	}
+	for name, err := range lastErr {
+		c.log.Warn("notification failed, will be repeated", "notifier", name, "err", err)
+	}
 }
 
 // findingOf rebuilds a Finding from a stored object (for notifications).
@@ -359,10 +501,7 @@ func findingOf(obj *unstructured.Unstructured) analysis.Finding {
 	return f
 }
 
-func (c *Controller) notify(ctx context.Context, event, ns, name string, f analysis.Finding) {
-	n := Notification{Event: event, Cluster: c.cfg.Cluster, Namespace: ns, Name: name, Rule: f.Rule,
-		Severity: f.Severity.String(), Category: f.Category, Title: f.Title, Details: f.Detail, Hint: f.Hint, Time: c.now().UTC()}
-	if err := c.notifier.Notify(ctx, n); err != nil {
-		c.log.Warn("notification failed", "finding", ns+"/"+name, "err", err)
-	}
+func (c *Controller) notify(ctx context.Context, to Notifier, event, ns, name string, f analysis.Finding) error {
+	return to.Notify(ctx, Notification{Event: event, Cluster: c.cfg.Cluster, Namespace: ns, Name: name, Rule: f.Rule,
+		Severity: f.Severity.String(), Category: f.Category, Title: f.Title, Details: f.Detail, Hint: f.Hint, Time: c.now().UTC()})
 }

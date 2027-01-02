@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"testing"
@@ -193,8 +194,8 @@ func TestContainerLevelFindings(t *testing.T) {
 		Containers: []k8smeta.Container{{Name: "app", ID: "c1"}, {Name: "proxy", ID: "c2"}}}}}
 	m.Index()
 	var ser []model.ResourceSample
-	for i := 0; i < 20; i++ {
-		ser = append(ser, model.ResourceSample{Time: to.Add(time.Duration(i-20) * 5 * time.Second), MemCurrent: 600 << 20,
+	for i := 0; i < 30; i++ {
+		ser = append(ser, model.ResourceSample{Time: to.Add(time.Duration(i-30) * 5 * time.Second), MemCurrent: 600 << 20,
 			Container: "c1", ContainerMem: uint64(300+i*5) << 20, ContainerMax: 512 << 20})
 	}
 	v := Build([]*model.Snapshot{{Node: "n", From: f, To: to, Series: map[string][]model.ResourceSample{"pod:p": ser}, Entities: map[string]*model.EntityStats{"pod:p": {
@@ -244,5 +245,182 @@ func TestMapIgnoresRecommendations(t *testing.T) {
 	}
 	if _, h := DependencyMap(v, []Finding{{Severity: SevWarn, Subjects: sub}}); h["shop/Deployment/payments"] != HealthWarn {
 		t.Errorf("health %v", h)
+	}
+}
+
+// Connections through a Service show the address of the client pod only on the
+// server's side: it has a name there although the pod is deleted.
+func TestTrafficOfDeletedPods(t *testing.T) {
+	from, to := lastMinute()
+	snaps := func(uid string) []*model.Snapshot {
+		return []*model.Snapshot{{Node: "a", From: from, To: to, Entities: map[string]*model.EntityStats{}, Pairs: []*model.Pair{
+			{Client: "10.0.1.9", Server: "10.96.0.9", Port: 443, Side: "client", Owner: "pod:" + uid, Connects: 5},
+			{Client: "10.0.1.9", Server: "10.0.1.5", Port: 8080, Side: "server", Owner: "pod:api", Connects: 5},
+		}}}
+	}
+	gone := func(uid, ip string, until time.Time) *k8smeta.GonePod {
+		return &k8smeta.GonePod{Pod: &k8smeta.Pod{UID: uid, Namespace: "shop", Name: uid, IP: ip, Workload: "Deployment/web", Created: until.Add(-time.Hour)}, At: until}
+	}
+	client := func(m *k8smeta.Meta, uid string) string {
+		for _, e := range Build(snaps(uid), m, Options{}).Edges {
+			if e.Port == 8080 {
+				return e.Client.Display()
+			}
+		}
+		return ""
+	}
+	m := edgeMeta("https")
+	if got := client(m, "web-1"); got != "10.0.1.9" {
+		t.Errorf("unknown pod: %s", got)
+	}
+	m.Gone = map[string]*k8smeta.GonePod{"web-1": gone("web-1", "10.0.1.9", to.Add(-30*time.Second))}
+	m.Index()
+	if got := client(m, "web-1"); got != "shop/web-1" {
+		t.Errorf("deleted pod: %s", got)
+	}
+	// its address already has the next pod: the sockets tell whose it was
+	m = edgeMeta("https", &k8smeta.Pod{UID: "web-2", Namespace: "shop", Name: "web-2", IP: "10.0.1.9", Phase: "Running", Created: to.Add(-20 * time.Second)})
+	m.Gone = map[string]*k8smeta.GonePod{"web-1": gone("web-1", "10.0.1.9", to.Add(-30*time.Second))}
+	m.Index()
+	if got := client(m, "web-1"); got != "shop/web-1" {
+		t.Errorf("address in use again, traffic of the deleted pod: %s", got)
+	}
+	if got := client(m, "web-2"); got != "shop/web-2" {
+		t.Errorf("address in use again, traffic of the new pod: %s", got)
+	}
+	// only its events are left, which do not have the address
+	m = edgeMeta("https")
+	m.Gone = map[string]*k8smeta.GonePod{"web-1": gone("web-1", "", to.Add(-30*time.Second))}
+	m.Index()
+	if got := client(m, "web-1"); got != "shop/web-1" {
+		t.Errorf("deleted pod known from events: %s", got)
+	}
+}
+
+// kube-proxy rejects what is sent to a Service without a ready pod, and the
+// kernel counts that like a packet a policy has dropped.
+func TestServiceWithoutPodsIsNoPolicy(t *testing.T) {
+	from, to := lastMinute()
+	pod := func(ready time.Time) *k8smeta.Pod {
+		p := &k8smeta.Pod{UID: "db", Namespace: "shop", Name: "db-0", IP: "10.0.1.7", Labels: map[string]string{"app": "db"}, Workload: "StatefulSet/db", Phase: "Running", Conditions: map[string]time.Time{}}
+		if !ready.IsZero() {
+			p.Conditions["Ready"] = ready
+		}
+		return p
+	}
+	stopping := pod(from.Add(-time.Hour))
+	stopping.Deleting = true
+	for name, c := range map[string]struct {
+		pod        *k8smeta.Pod
+		dst        string
+		port       uint16
+		reason     string
+		policy     bool
+		title, why string
+	}{
+		"no pod":            {nil, "10.96.0.7", 5432, "NETFILTER_DROP", false, "svc/shop/db has no ready pod", "no pod matches its selector (app=db)"},
+		"not ready":         {pod(time.Time{}), "10.96.0.7", 5432, "NETFILTER_DROP", false, "svc/shop/db has no ready pod", "none of its 1 pod(s) is ready"},
+		"being deleted":     {stopping, "10.96.0.7", 5432, "NETFILTER_DROP", false, "svc/shop/db has no ready pod", "no pod matches"},
+		"ready since then":  {pod(to.Add(-20 * time.Second)), "10.96.0.7", 5432, "NETFILTER_DROP", false, "svc/shop/db had no ready pod for a while", "maxUnavailable"},
+		"ready all along":   {pod(from.Add(-time.Hour)), "10.96.0.7", 5432, "NETFILTER_DROP", true, "", ""},
+		"to the pod itself": {pod(from.Add(-time.Hour)), "10.0.1.7", 5432, "NETFILTER_DROP", true, "", ""},
+		"another port":      {nil, "10.96.0.7", 22, "NETFILTER_DROP", true, "", ""},
+		"one of many drops": {nil, "10.96.0.7", 0, "NETFILTER_DROP", false, "svc/shop/db has no ready pod", "no pod matches"},
+		"CNI dataplane":     {nil, "10.96.0.7", 5432, "TC_DROP", true, "", ""},
+	} {
+		var extra []*k8smeta.Pod
+		if c.pod != nil {
+			extra = append(extra, c.pod)
+		}
+		m := edgeMeta("https", extra...)
+		m.Services = append(m.Services, &k8smeta.Service{Namespace: "shop", Name: "db", ClusterIPs: []string{"10.96.0.7"}, Selector: map[string]string{"app": "db"}, Ports: []k8smeta.ServicePort{{Port: 5432}}})
+		m.Index()
+		v := Build([]*model.Snapshot{{Node: "a", From: from, To: to, Entities: map[string]*model.EntityStats{},
+			Pairs: []*model.Pair{{Client: "10.0.1.5", Server: c.dst, Port: cmp.Or(c.port, 5432), Side: "client", Owner: "pod:api", Connects: 40, Refused: 40}},
+			Drops: []*model.Drop{{Src: "10.0.1.5", Dst: c.dst, Port: c.port, Proto: "tcp", Reason: c.reason, Count: 40}}}}, m, Options{})
+		rules := map[string]Finding{}
+		for _, f := range Doctor(v, nil) {
+			rules[f.Rule] = f
+		}
+		_, policy := rules["policy-denials"]
+		f, unserved := rules["service-without-pods"]
+		_, refused := rules["refused"]
+		if policy != c.policy || unserved == c.policy || refused || !strings.HasPrefix(f.Title, c.title) || !strings.Contains(f.Hint, c.why) {
+			t.Errorf("%s: policy %v, refused %v, service %+v", name, policy, refused, f)
+		}
+		if n := len(PolicyDenials(v)) + len(Unserved(v)); n != 1 {
+			t.Errorf("%s: told %d times", name, n)
+		}
+	}
+}
+
+// What happens to a workload during its rollout is part of it, not the cause.
+func TestRolloutIsTheCause(t *testing.T) {
+	now := time.Now()
+	ch := []k8smeta.Change{
+		{Time: now.Add(-4 * time.Minute), Kind: "rollout", Namespace: "shop", Name: "Deployment/api-gateway", Text: "another rollout"},
+		{Time: now.Add(-3 * time.Minute), Kind: "rollout", Namespace: "shop", Name: "Deployment/api", Text: "rollback"},
+		{Time: now.Add(-2 * time.Minute), Kind: "kill", Namespace: "shop", Name: "Pod/api-66d-x", Text: "Stopping container api"},
+		{Time: now.Add(-time.Minute), Kind: "rollout", Namespace: "shop", Name: "Deployment/api-gateway", Text: "another rollout"},
+	}
+	if got := correlate(ch, now, now, "shop", "shop/Deployment/api"); got != "3m0s before: rollback" {
+		t.Errorf("cause: %s", got)
+	}
+	// also for those that depend on it, unless something happened to them
+	if got := correlate(ch[:3], now, now, "shop", "shop/Deployment/web"); got != "3m0s before: rollback" {
+		t.Errorf("cause for another workload: %s", got)
+	}
+	ch = append(ch, k8smeta.Change{Time: now.Add(-5 * time.Minute), Kind: "oom", Namespace: "shop", Name: "Pod/web-1", Text: "OOM"})
+	if got := correlate(ch, now, now, "shop", "shop/Deployment/web"); got != "5m0s before: OOM" {
+		t.Errorf("cause for a workload with a problem of its own: %s", got)
+	}
+}
+
+// A policy that rejects instead of dropping makes the client's connects look
+// refused. It connects to the Service, the policy is about the pod.
+func TestRejectedByPolicyIsNotRefused(t *testing.T) {
+	from, to := lastMinute()
+	for _, c := range []struct {
+		drops   uint64
+		port    uint16
+		refused bool
+	}{{80, 5432, false}, {80, 0, false}, {3, 5432, true}} { // some late packets do not explain 40 refused connects
+		m := edgeMeta("https", &k8smeta.Pod{UID: "db", Namespace: "shop", Name: "db-0", IP: "10.0.1.7", Labels: map[string]string{"app": "db"}, Phase: "Running",
+			Containers: []k8smeta.Container{{Name: "db", PortNames: map[string]int32{"sql": 5432}}}})
+		m.Services = append(m.Services, &k8smeta.Service{Namespace: "shop", Name: "db", ClusterIPs: []string{"10.96.0.7"}, Selector: map[string]string{"app": "db"}, Ports: []k8smeta.ServicePort{{Port: 80, TargetPort: "sql"}}})
+		m.Index()
+		v := Build([]*model.Snapshot{{Node: "a", From: from, To: to, Entities: map[string]*model.EntityStats{},
+			Pairs: []*model.Pair{{Client: "10.0.1.5", Server: "10.96.0.7", Port: 80, Side: "client", Owner: "pod:api", Connects: 40, Refused: 40}},
+			Drops: []*model.Drop{{Src: "10.0.1.5", Dst: "10.0.1.7", Port: c.port, Proto: "tcp", Reason: "NETFILTER_DROP", Count: c.drops}}}}, m, Options{})
+		if got := len(ruleRefused(v)) > 0; got != c.refused || len(rulePolicyDenials(v)) != 1 {
+			t.Errorf("%d packets dropped: refused %v, policy findings %d", c.drops, got, len(rulePolicyDenials(v)))
+		}
+	}
+}
+
+// Everybody has 127.0.0.1: a deleted pod that used it does not own what others
+// do there.
+func TestLoopbackIsNotOneOfADeletedPod(t *testing.T) {
+	from, to := lastMinute()
+	m := edgeMeta("https")
+	m.Gone = map[string]*k8smeta.GonePod{"old": {Pod: &k8smeta.Pod{UID: "old", Namespace: "shop", Name: "old"}, At: to}}
+	m.Index()
+	v := Build([]*model.Snapshot{{Node: "a", From: from, To: to, Entities: map[string]*model.EntityStats{}, Pairs: []*model.Pair{
+		{Client: "127.0.0.1", Server: "127.0.0.1", Port: 8080, Side: "client", Owner: "pod:old", Connects: 1},
+		{Client: "127.0.0.1", Server: "127.0.0.1", Port: 10250, Side: "client", Owner: "host:kubelet", Connects: 1},
+	}}}, m, Options{})
+	for _, e := range v.Edges {
+		if e.Port == 10250 && e.Client.Kind != KindHost {
+			t.Errorf("the kubelet is taken for %s", e.Client.Display())
+		}
+	}
+}
+
+// A failure rate that was high before is not back to normal while it is still
+// as bad as when the alarm was raised.
+func TestRecoveryOfAHighErrorRate(t *testing.T) {
+	m := metricDef{unit: "ratio", floor: 0.02}
+	if !m.jumped(0.30, 0.41) || m.recovered(0.30, 0.41) || !m.recovered(0.30, 0.33) || !m.recovered(0.01, 0.015) || m.recovered(0.05, 0.12) {
+		t.Errorf("30%% → 41%%: jumped %v, recovered %v", m.jumped(0.30, 0.41), m.recovered(0.30, 0.41))
 	}
 }

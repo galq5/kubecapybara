@@ -612,10 +612,7 @@ func DNS(w io.Writer, st Style, v *analysis.View, f Filter) {
 
 	Section(w, st, "Top names")
 	tn := &Table{Headers: []string{"NAME", "QUERIES", "NXDOMAIN", "ERRORS", "TIMEOUTS", "AVG", "FROM"}, Right: map[int]bool{1: true, 2: true, 3: true, 4: true, 5: true}, MaxCol: 64}
-	for _, n := range analysis.TopDNSNames(v, 25) {
-		if !f.match(n.Name, n.Entity) {
-			continue
-		}
+	for _, n := range FilterDNSNames(v, f, 25) {
 		avg := 0.0
 		if n.Answered > 0 {
 			avg = float64(n.LatSumUs) / float64(n.Answered)
@@ -802,7 +799,7 @@ func Nodes(w io.Writer, st Style, v *analysis.View, f Filter, detail int) {
 			if analysis.BenignDrop(r) {
 				note = st.Dim("usually benign")
 			}
-			ex := fmt.Sprintf("%s → %s:%d/%s", v.IPEndpoint(a.ex.Src, "").Display(), v.IPEndpoint(a.ex.Dst, "").Display(), a.ex.Port, a.ex.Proto)
+			ex := fmt.Sprintf("%s → %s:%s/%s", v.IPEndpoint(a.ex.Src, "").Display(), v.IPEndpoint(a.ex.Dst, "").Display(), model.PortLabel(a.ex.Port), a.ex.Proto)
 			t.AddRow(r, fmt.Sprint(a.count), fmt.Sprint(a.flows), ex, note)
 		}
 		t.Render(w, st)
@@ -904,11 +901,7 @@ func Cost(w io.Writer, st Style, v *analysis.View, f Filter, price analysis.Pric
 	}
 	var total float64
 	t := &Table{Headers: []string{"CLIENT", "SERVER", "ZONES", "BYTES/s", "≈ $/MONTH"}, Right: map[int]bool{3: true, 4: true}}
-	inNS := func(workload string) bool { return f.Namespace == "" || strings.HasPrefix(workload, f.Namespace+"/") }
-	for _, c := range costs {
-		if !f.match(c.Client, c.Server) || !(inNS(c.Client) || inNS(c.Server)) {
-			continue
-		}
+	for _, c := range FilterCrossZone(costs, f) {
 		total += c.MonthlyUSD
 		t.AddRow(c.Client, c.Server, c.ClientZone+" → "+c.ServerZone, analysis.Bytes(c.BytesPerSec), analysis.Money(c.MonthlyUSD))
 	}
@@ -924,7 +917,11 @@ func Rollout(w io.Writer, st Style, rep *analysis.RolloutReport) {
 		if g.New {
 			mark = st.Accent("  NEW")
 		}
-		fmt.Fprintf(w, "%s revision %-4s %-40s %d pod(s)\n", mark, orDash(g.Revision), g.Name, len(g.Pods))
+		pods := fmt.Sprintf("%d pod(s)", len(g.Pods))
+		if g.Gone {
+			pods += ", deleted since"
+		}
+		fmt.Fprintf(w, "%s revision %-4s %-40s %s\n", mark, orDash(g.Revision), g.Name, pods)
 	}
 	fmt.Fprintln(w)
 	t := &Table{Headers: []string{"METRIC", "OLD", "NEW", ""}, Right: map[int]bool{1: true, 2: true}}

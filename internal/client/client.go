@@ -85,21 +85,55 @@ func NewKubeSource(cs kubernetes.Interface, ns, selector string, port int, clust
 
 func (k *KubeSource) Describe() string { return "cluster agents in namespace " + k.Namespace }
 
-func (k *KubeSource) agents(ctx context.Context) ([]corev1.Pod, error) {
+// NodeError is the error of one node: the data of the others is complete.
+type NodeError struct {
+	Node string
+	Err  error
+}
+
+func (e *NodeError) Error() string { return e.Err.Error() }
+func (e *NodeError) Unwrap() error { return e.Err }
+
+func missingAgent(m k8smeta.MissingAgent) error {
+	return &NodeError{m.Node, fmt.Errorf("agent %s (node %s) is not running: %s", m.Pod, m.Node, m.Reason)}
+}
+
+// agents returns the agents that run, and an error for each node whose agent
+// does not.
+func (k *KubeSource) agents(ctx context.Context) ([]*corev1.Pod, []error) {
 	pods, err := k.CS.CoreV1().Pods(k.Namespace).List(ctx, metav1.ListOptions{LabelSelector: k.Selector})
 	if err != nil {
-		return nil, fmt.Errorf("listing agent pods in %s: %w", k.Namespace, err)
+		return nil, []error{fmt.Errorf("listing agent pods in %s: %w", k.Namespace, err)}
 	}
-	var out []corev1.Pod
-	for _, p := range pods.Items {
-		if p.Status.Phase == corev1.PodRunning {
-			out = append(out, p)
+	all := make([]*corev1.Pod, 0, len(pods.Items))
+	for i := range pods.Items {
+		all = append(all, &pods.Items[i])
+	}
+	out, missing := k8smeta.SplitAgents(all, time.Now())
+	var errs []error
+	for _, m := range missing {
+		errs = append(errs, missingAgent(m))
+	}
+	if len(out) == 0 && len(missing) == 0 {
+		return nil, []error{fmt.Errorf("no running agents found in namespace %q (selector %q) - is the chart installed in this cluster? If it is in another namespace, pass --agent-namespace", k.Namespace, k.Selector)}
+	}
+	return out, errs
+}
+
+// agentOn returns the agent of a node.
+func (k *KubeSource) agentOn(ctx context.Context, node string) (*corev1.Pod, error) {
+	agents, errs := k.agents(ctx)
+	for _, p := range agents {
+		if p.Spec.NodeName == node {
+			return p, nil
 		}
 	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no running agents found in namespace %q (selector %q) - is the DaemonSet deployed?", k.Namespace, k.Selector)
+	for _, err := range errs {
+		if e := (*NodeError)(nil); !errors.As(err, &e) || e.Node == node {
+			return nil, err
+		}
 	}
-	return out, nil
+	return nil, fmt.Errorf("no agent running on node %s", node)
 }
 
 func (k *KubeSource) get(ctx context.Context, pod, path string, params map[string]string) ([]byte, error) {
@@ -119,7 +153,10 @@ func (k *KubeSource) get(ctx context.Context, pod, path string, params map[strin
 		k.tokenCache.invalidate(t)
 		return nil, fmt.Errorf("agent rejected the request: need read access to secret %s/%s holding the agent token: %w", k.Namespace, k.TokenSecret, err)
 	}
-	return b, err
+	if err != nil {
+		return nil, withBody(err, b)
+	}
+	return b, nil
 }
 
 // TokenHeader carries the agent API token (see agent.requireToken).
@@ -137,20 +174,16 @@ func rangeParams(from, to time.Time, lite bool) map[string]string {
 }
 
 func (k *KubeSource) Snapshots(ctx context.Context, from, to time.Time, lite bool) ([]*model.Snapshot, []error) {
-	agents, err := k.agents(ctx)
-	if err != nil {
-		return nil, []error{err}
-	}
+	agents, errs := k.agents(ctx)
 	var (
-		mu   sync.Mutex
-		wg   sync.WaitGroup
-		out  []*model.Snapshot
-		errs []error
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		out []*model.Snapshot
 	)
 	sem := make(chan struct{}, 16)
 	for _, p := range agents {
 		wg.Add(1)
-		go func(p corev1.Pod) {
+		go func(p *corev1.Pod) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -162,7 +195,7 @@ func (k *KubeSource) Snapshots(ctx context.Context, from, to time.Time, lite boo
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				errs = append(errs, fmt.Errorf("agent %s (node %s): %w", p.Name, p.Spec.NodeName, err))
+				errs = append(errs, &NodeError{p.Spec.NodeName, fmt.Errorf("agent %s (node %s): %w", p.Name, p.Spec.NodeName, err)})
 				return
 			}
 			if snap.Node == "" {
@@ -178,29 +211,23 @@ func (k *KubeSource) Snapshots(ctx context.Context, from, to time.Time, lite boo
 }
 
 func (k *KubeSource) Profile(ctx context.Context, node, entity string, seconds, hz int) (*model.Profile, error) {
-	agents, err := k.agents(ctx)
+	p, err := k.agentOn(ctx, node)
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range agents {
-		if p.Spec.NodeName != node {
-			continue
-		}
-		// ProxyGet only issues GETs; the profile endpoint accepts GET too.
-		raw, err := k.get(ctx, p.Name, "/v1/profile", map[string]string{
-			"entity": entity, "seconds": strconv.Itoa(seconds), "hz": strconv.Itoa(hz),
-		})
-		if err != nil {
-			return nil, err
-		}
-		var prof model.Profile
-		if err := json.Unmarshal(raw, &prof); err != nil {
-			return nil, err
-		}
-		prof.Clean()
-		return &prof, nil
+	// ProxyGet only issues GETs; the profile endpoint accepts GET too.
+	raw, err := k.get(ctx, p.Name, "/v1/profile", map[string]string{
+		"entity": entity, "seconds": strconv.Itoa(seconds), "hz": strconv.Itoa(hz),
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("no agent running on node %s", node)
+	var prof model.Profile
+	if err := json.Unmarshal(raw, &prof); err != nil {
+		return nil, err
+	}
+	prof.Clean()
+	return &prof, nil
 }
 
 func (k *KubeSource) Changes(ctx context.Context, since time.Time) ([]k8smeta.Change, error) {
@@ -213,21 +240,15 @@ func (k *KubeSource) PodEvents(ctx context.Context, ns, uid string) ([]k8smeta.P
 }
 
 func (k *KubeSource) Counters(ctx context.Context, node, entity string, seconds int) (*model.Counters, error) {
-	agents, err := k.agents(ctx)
+	p, err := k.agentOn(ctx, node)
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range agents {
-		if p.Spec.NodeName == node {
-			raw, err := k.get(ctx, p.Name, "/v1/counters", map[string]string{"entity": entity, "seconds": strconv.Itoa(seconds)})
-			if err != nil {
-				return nil, err
-			}
-			var c model.Counters
-			return &c, json.Unmarshal(raw, &c)
-		}
+	raw, err := k.get(ctx, p.Name, "/v1/counters", map[string]string{"entity": entity, "seconds": strconv.Itoa(seconds)})
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("no agent running on node %s", node)
+	return decode[model.Counters](raw)
 }
 
 func (k *KubeSource) Meta(ctx context.Context) (*k8smeta.Meta, error) {
@@ -242,6 +263,14 @@ func (k *KubeSource) Meta(ctx context.Context) (*k8smeta.Meta, error) {
 			return k.meta, nil
 		}
 		return nil, err
+	}
+	if k.meta != nil {
+		m.KeepGone(k.meta, k8smeta.GoneFor)
+	} else {
+		// without them deleted pods have no names: nothing else is missing
+		gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = m.LoadGone(gctx, k.CS)
+		cancel()
 	}
 	k.meta = m
 	return m, nil
@@ -401,8 +430,7 @@ func (d *DirectSource) Counters(ctx context.Context, node, entity string, second
 		if err != nil {
 			return nil, err
 		}
-		var c model.Counters
-		return &c, json.Unmarshal(raw, &c)
+		return decode[model.Counters](raw)
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no agent for node %s", node)
@@ -453,9 +481,10 @@ func (f *FileSource) Describe() string {
 // Bundle returns the loaded bundle.
 func (f *FileSource) Bundle() *Bundle { return f.bundle }
 
+// Snapshots returns what the bundle holds, whatever the range: the window,
+// or the baseline (maybe none) for lite, which is what that is asked with.
 func (f *FileSource) Snapshots(ctx context.Context, from, to time.Time, lite bool) ([]*model.Snapshot, []error) {
-	// a bundle holds a single window: return the baseline for older ranges
-	if len(f.bundle.Baseline) > 0 && !to.After(f.bundle.From) {
+	if lite {
 		return f.bundle.Baseline, nil
 	}
 	return f.bundle.Snapshots, nil
@@ -475,6 +504,15 @@ func (f *FileSource) Changes(context.Context, time.Time) ([]k8smeta.Change, erro
 
 func (f *FileSource) PodEvents(context.Context, string, string) ([]k8smeta.PodEvent, error) {
 	return nil, nil
+}
+
+// decode returns what an API answered.
+func decode[T any](b []byte) (*T, error) {
+	v := new(T)
+	if err := json.Unmarshal(b, v); err != nil {
+		return nil, err
+	}
+	return v, nil
 }
 
 func sortSnaps(s []*model.Snapshot) {

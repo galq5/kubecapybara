@@ -52,7 +52,8 @@ func (t *secretToken) get(ctx context.Context, cs kubernetes.Interface, namespac
 func (t *secretToken) invalidate(rejected string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.value == rejected {
+	// without a token the last lookup failed: the next one is to wait
+	if rejected != "" && t.value == rejected {
 		t.value = ""
 		t.failedAt = time.Time{}
 	}

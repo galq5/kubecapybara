@@ -1,7 +1,9 @@
 package k8smeta
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -68,5 +70,35 @@ func TestServiceDefaultTargetPort(t *testing.T) {
 	}
 	if got := m.Services[0].Ports[0].TargetPort; got != "8080" {
 		t.Fatalf("default TargetPort = %q, want 8080", got)
+	}
+}
+
+// A deleted pod keeps its name for a while, also in what a hub sends to its
+// clients, but does not count as a pod.
+func TestKeepGone(t *testing.T) {
+	first := &Meta{Pods: map[string]*Pod{"a": {UID: "a", Name: "api-1"}, "b": {UID: "b", Name: "api-2"}}}
+	second := &Meta{Pods: map[string]*Pod{"b": first.Pods["b"]}}
+	second.KeepGone(first, time.Hour)
+	raw, err := json.Marshal(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m Meta
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Index()
+	if len(m.Pods) != 1 || len(m.Gone) != 1 || m.Pod("a") == nil || m.Pod("a").Name != "api-1" {
+		t.Fatalf("pods %v, deleted %v", m.Pods, m.Gone)
+	}
+	third := &Meta{Pods: map[string]*Pod{"b": first.Pods["b"]}}
+	third.KeepGone(&m, time.Hour)
+	if third.Pod("a") == nil || !third.Gone["a"].At.Equal(m.Gone["a"].At) {
+		t.Error("the time of the deletion was not kept")
+	}
+	late := &Meta{Pods: map[string]*Pod{}}
+	late.KeepGone(&m, 0)
+	if late.Pod("a") != nil {
+		t.Error("kept longer than asked")
 	}
 }

@@ -141,6 +141,7 @@ func (m *metrics) observe(w *Window) {
 			}
 			m.counter("capybara_dns_queries_total", "DNS queries sent.", el, float64(d.Queries), now)
 			m.counter("capybara_dns_timeouts_total", "DNS queries without an answer within 5s.", el, float64(d.Timeouts), now)
+			m.counter("capybara_dns_resent_total", "DNS queries sent again for want of an answer.", el, float64(d.Resent), now)
 			m.counter("capybara_dns_ndots_waste_total", "NXDOMAIN lookups caused by search-path expansion (ndots).", el, float64(d.NdotsWaste), now)
 			m.histogram("capybara_dns_latency_seconds", "DNS client latency.", el, d.Lat, now)
 		}

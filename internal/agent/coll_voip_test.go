@@ -122,6 +122,20 @@ func TestSIPLongRingingIsNotATimeout(t *testing.T) {
 	}
 }
 
+// The pod's DNS query left from port 32768, the end of the RTP range, and its
+// random ID looked like an RTP header.
+func TestDNSIsNoMediaStream(t *testing.T) {
+	for _, c := range []struct {
+		packets       uint64
+		local, remote uint16
+		want          bool
+	}{{1, 32768, 53, false}, {500, 32768, 53, false}, {2, 20000, 20002, false}, {3, 20000, 20002, true}} {
+		if got := isMedia(c.packets, c.local, c.remote); got != c.want {
+			t.Errorf("%+v: %v", c, got)
+		}
+	}
+}
+
 func TestRTPDelta(t *testing.T) {
 	// first read: 100 expected, 97 received
 	d := rtpDelta(rtpCounters{}, rtpCounters{Packets: 97, Expected: 100}, false)
@@ -148,7 +162,7 @@ func TestRTPDelta(t *testing.T) {
 func TestRTPStatsOneWay(t *testing.T) {
 	sample := func() []rtpSample {
 		return []rtpSample{
-			{egress: false, ssrc: 1, peer: "10.0.0.9", d: rtpDeltaT{Packets: 240, Expected: 250, Lost: 10}, jitterUs: 4000, jitterMaxUs: 9000},
+			{egress: false, ssrc: 1, peer: "10.0.0.9", d: rtpDeltaT{Packets: 240, Expected: 250, Lost: 10}, measured: true, jitterUs: 4000, jitterMaxUs: 9000},
 			{egress: true, ssrc: 2, peer: "10.0.0.9", d: rtpDeltaT{Packets: 250}},
 			{egress: true, ssrc: 3, peer: "10.0.0.50", d: rtpDeltaT{Packets: 250}}, // nothing comes back
 		}

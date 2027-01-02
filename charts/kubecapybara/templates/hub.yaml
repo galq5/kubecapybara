@@ -1,14 +1,17 @@
 {{- if .Values.hub.enabled }}
 {{- $fullname := include "capybara.fullname" . }}
 {{- $h := .Values.hub }}
+{{- if include "capybara.createsServiceAccount" $h }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ $fullname }}-hub
+  name: {{ include "capybara.hubServiceAccountName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "capybara.labels" . | nindent 4 }}
 ---
+{{- end }}
+{{- if .Values.rbac.create }}
 # Informers on cluster metadata (watch instead of repeated LISTs), events
 # and ConfigMaps for the change timeline.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -43,9 +46,10 @@ roleRef:
   name: {{ $fullname }}-hub
 subjects:
   - kind: ServiceAccount
-    name: {{ $fullname }}-hub
+    name: {{ include "capybara.hubServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
+{{- end }}
 # kubectl capybara finds the hub by the app.kubernetes.io/name label.
 apiVersion: v1
 kind: Service
@@ -88,14 +92,15 @@ spec:
         {{- include "capybara.labels" . | nindent 8 }}
         app.kubernetes.io/name: capybara-hub
         app.kubernetes.io/instance: {{ .Release.Name }}
-      {{- if .Values.metrics.podAnnotations }}
       annotations:
+        {{- if .Values.metrics.podAnnotations }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $h.port | quote }}
         prometheus.io/path: /metrics
-      {{- end }}
+        {{- end }}
+        {{- include "capybara.tokenChecksum" . | nindent 8 }}
     spec:
-      serviceAccountName: {{ $fullname }}-hub
+      serviceAccountName: {{ include "capybara.hubServiceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -128,15 +133,11 @@ spec:
             - --cache-ttl={{ .Values.agent.interval }}
             - --default-top={{ $h.defaultTop }}
             {{- range $h.extraArgs }}
-            - {{ . }}
+            - {{ . | quote }}
             {{- end }}
           {{- if .Values.auth.enabled }}
           env:
-            - name: CAPYBARA_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.auth.secretName }}
-                  key: token
+            {{- include "capybara.tokenEnv" . | nindent 12 }}
           {{- end }}
           ports:
             - name: http

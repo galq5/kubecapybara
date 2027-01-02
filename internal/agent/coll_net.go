@@ -124,14 +124,14 @@ func (c *netCollector) handleEvent(ev *bpf.NetNetEvent) {
 	addr := ip16(ev.Addr)
 	switch ev.Type {
 	case netEvListen:
-		a.rec.Listen(model.Listen{Entity: info.Entity, Port: ev.Port, Addr: addr, Comm: comm, Time: t})
+		a.rec.Listen(model.Listen{Entity: info.Entity, Port: ev.Port, Addr: addr, Comm: comm, Time: t}, uint64(ev.Inode))
 		a.rec.Add(model.Event{
 			Time: t, Entity: info.Entity, Type: model.EvListen, PID: ev.Pid, Comm: comm,
 			Message: fmt.Sprintf("listening on %s:%d", addr, ev.Port),
 			Fields:  map[string]string{"port": fmt.Sprint(ev.Port)},
 		})
 	case netEvUnlisten:
-		a.rec.Unlisten(info.Entity, ev.Port)
+		a.rec.Unlisten(info.Entity, ev.Port, uint64(ev.Inode))
 	case netEvConnectStart:
 		a.rec.Add(model.Event{
 			Time: t, Entity: info.Entity, Type: model.EvConnect, PID: ev.Pid, Comm: comm,
@@ -249,7 +249,8 @@ func (c *netCollector) scanSockets(w *Window) {
 	)
 	it := c.objs.Socks.Iterate()
 	for it.Next(&k, &si) {
-		if si.HasKey == 0 || si.EstNs == 0 {
+		// without a start it was open before the agent was
+		if si.HasKey == 0 || si.EstNs == 0 && si.StartNs != 0 {
 			continue
 		}
 		key := si.Key

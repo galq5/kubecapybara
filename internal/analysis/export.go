@@ -70,6 +70,8 @@ func DependencyMap(v *View, findings []Finding) ([]MapEdge, map[string]string) {
 			wk := s
 			if e := v.Entities[s]; e != nil {
 				wk = e.Endpoint.WorkloadKey()
+			} else if kind, name, ok := strings.Cut(s, ":"); ok && (kind == "node" || kind == "svc") {
+				wk = kind + "/" + name // as WorkloadKey names them
 			}
 			h := HealthWarn
 			if f.Severity == SevCrit {

@@ -223,14 +223,24 @@ func (c *procCollector) handle(ev *bpf.ProcCapyProcEvent) {
 		from := fmt.Sprintf("%s (pid %d)", comm, ev.Pid)
 		if ev.Pid == ev.TargetPid {
 			from = "the kernel (fault in the process itself)"
+			if ev.Code == 9 { // no fault ends in SIGKILL; the OOM killer does
+				from = "the kernel or itself"
+			}
 		} else if sender.Entity != target.Entity {
 			from += " in " + sender.Entity
 		}
 		sev := model.SevWarn
-		if ev.Code == 15 {
+		switch ev.Code {
+		case 4, 6, 7, 8, 9, 11:
+		default: // SIGTERM, or another one that an image asks to be stopped with
 			sev = model.SevInfo
 		}
 		msg := fmt.Sprintf("%s delivered to %s (pid %d) by %s", sname, tcomm, ev.TargetPid, from)
+		if ev.Pid == ev.TargetPid && ev.Handled == 1 {
+			// how the JVM and others check for null pointers and stop threads
+			sev = model.SevInfo
+			msg += ", which has a handler for it"
+		}
 		a.rec.Add(model.Event{
 			Time: t, Entity: target.Entity, Type: model.EvSignal, Severity: sev, PID: ev.TargetPid, Comm: tcomm, Message: msg,
 			Fields: map[string]string{"signal": sname, "sender": comm, "senderPid": fmt.Sprint(ev.Pid), "senderEntity": sender.Entity, "nsPid": fmt.Sprint(ev.TargetNsPid)},

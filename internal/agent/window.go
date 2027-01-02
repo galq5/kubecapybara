@@ -59,6 +59,40 @@ func (w *Window) AddDrop(d *model.Drop) {
 	w.Drops[k] = &c
 }
 
+// maxDrops bounds the dropped packets kept per window: a media server or a
+// port scan has one entry per port, which was most of the history's memory.
+const maxDrops = 200
+
+// limitDrops keeps the max entries with the most packets. The others are
+// added up per pair of addresses (port 0), and when those are too many as
+// well per destination and then per reason (address 0.0.0.0). No packet is
+// lost from the totals.
+func (w *Window) limitDrops(max int) {
+	const anyIP = "0.0.0.0"
+	for _, widen := range []func(d *model.Drop){
+		func(d *model.Drop) { d.Port = 0 },
+		func(d *model.Drop) { d.Port, d.Src = 0, anyIP },
+		func(d *model.Drop) { d.Port, d.Src, d.Dst = 0, anyIP, anyIP },
+	} {
+		if len(w.Drops) <= max {
+			return
+		}
+		all := make([]*model.Drop, 0, len(w.Drops))
+		for _, d := range w.Drops {
+			all = append(all, d)
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].Count > all[j].Count })
+		w.Drops = make(map[model.DropKey]*model.Drop, max)
+		for i, d := range all {
+			c := *d // the window this came from may still be in use
+			if i >= max/2 {
+				widen(&c)
+			}
+			w.AddDrop(&c)
+		}
+	}
+}
+
 // Merge adds o into w and widens the time range.
 func (w *Window) Merge(o *Window) {
 	if w.Start.IsZero() || (!o.Start.IsZero() && o.Start.Before(w.Start)) {
@@ -98,12 +132,14 @@ func NewStore(fineKeep, keep time.Duration) *Store {
 
 // Add appends a collected window.
 func (s *Store) Add(w *Window) {
+	w.limitDrops(maxDrops)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fine = append(s.fine, w)
 
 	bucket := w.Start.Truncate(s.rollEvery)
 	if s.pending != nil && !s.pending.Start.Truncate(s.rollEvery).Equal(bucket) {
+		s.pending.limitDrops(maxDrops)
 		s.coarse = append(s.coarse, s.pending)
 		s.pending = nil
 	}
@@ -114,11 +150,34 @@ func (s *Store) Add(w *Window) {
 
 	now := w.End
 	for len(s.fine) > 0 && now.Sub(s.fine[0].End) > s.fineKeep {
-		s.fine = s.fine[1:]
+		s.fine = forget(s.fine, 1)
 	}
 	for len(s.coarse) > 0 && now.Sub(s.coarse[0].End) > s.keep {
-		s.coarse = s.coarse[1:]
+		s.coarse = forget(s.coarse, 1)
 	}
+}
+
+// forget removes the first n windows. The array behind the slice would keep
+// them in memory until it is replaced.
+func forget(ws []*Window, n int) []*Window {
+	clear(ws[:n])
+	return ws[n:]
+}
+
+// minRollups is the history that is kept whatever the memory.
+const minRollups = 30
+
+// Shrink forgets the oldest tenth of the rollups and returns the start of the
+// oldest one left, or false when there is nothing to forget.
+func (s *Store) Shrink() (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := min((len(s.coarse)+9)/10, len(s.coarse)-minRollups)
+	if n <= 0 {
+		return time.Time{}, false
+	}
+	s.coarse = forget(s.coarse, n)
+	return s.coarse[0].Start, true
 }
 
 // Query merges all data overlapping [from, to).

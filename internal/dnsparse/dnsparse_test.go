@@ -68,17 +68,22 @@ func TestParse(t *testing.T) {
 
 func TestIsSearchExpansion(t *testing.T) {
 	cases := map[string]bool{
-		"api.stripe.com.default.svc.cluster.local":   true,
-		"payments.default.default.svc.cluster.local": true,
-		"api.stripe.com.svc.cluster.local":           true,
-		"api.stripe.com.cluster.local":               true,
-		"payments.default.svc.cluster.local":         false,
-		"payments.svc.cluster.local":                 false,
-		"10-0-0-1.default.pod.cluster.local":         false,
-		"api.stripe.com":                             false,
-		"google.com.svc.cluster.local":               true,
-		"api.app.svc.cluster.local":                  false, // namespace "app", missing service
-		"web.dev.svc.cluster.local":                  false,
+		"api.stripe.com.default.svc.cluster.local":     true,
+		"payments.default.default.svc.cluster.local":   true,
+		"api.stripe.com.svc.cluster.local":             true,
+		"api.stripe.com.cluster.local":                 true,
+		"payments.default.svc.cluster.local":           false,
+		"payments.svc.cluster.local":                   false,
+		"10-0-0-1.default.pod.cluster.local":           false,
+		"api.stripe.com":                               false,
+		"google.com.svc.cluster.local":                 true,
+		"api.app.svc.cluster.local":                    false, // namespace "app", missing service
+		"web.dev.svc.cluster.local":                    false,
+		"db-1.db.prod.svc.cluster.local":               false, // a pod that is down
+		"_pg._tcp.db.prod.svc.cluster.local":           false,
+		"redis.cache.default.svc.cluster.local":        true,
+		"s3-1.amazonaws.com.default.svc.cluster.local": true,
+		"api-1.stripe.com.svc.cluster.local":           true,
 	}
 	for name, want := range cases {
 		if got := IsSearchExpansion(name, "cluster.local"); got != want {

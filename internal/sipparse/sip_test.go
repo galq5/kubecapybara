@@ -42,8 +42,8 @@ a=rtpmap:96 VP8/90000
 	if s.Codecs[111] != (Codec{"opus", 48000}) || s.Codecs[0].Name != "PCMU" || s.Codecs[101].Clock != 8000 {
 		t.Fatalf("codecs %+v", s.Codecs)
 	}
-	if _, ok := s.Codecs[96]; ok {
-		t.Fatal("video codec in audio map")
+	if s.Codecs[96] != (Codec{"VP8", 90000}) { // its clock is needed for the jitter
+		t.Fatalf("video codec %+v", s.Codecs[96])
 	}
 }
 
@@ -70,7 +70,11 @@ func TestTruncatedAndGarbage(t *testing.T) {
 		t.Fatalf("truncated: %+v %v", m, err)
 	}
 	for _, s := range []string{"", "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "SIP/2.0 999 Nope\r\nCall-ID: x\r\nCSeq: 1 INVITE\r\n", "\x80\x00garbage",
-		"INVITE sip:a SIP/2.0\r\nCSeq: 1 INVITE\r\n"} {
+		"INVITE sip:a SIP/2.0\r\nCSeq: 1 INVITE\r\n",
+		// cut before or within the line with the number
+		"INVITE sip:a SIP/2.0\r\nCall-ID: x\r\nRecord-Route: <sip:p1>\r\nRecord-Rou",
+		"INVITE sip:a SIP/2.0\r\nCall-ID: x\r\nCSeq: 31",
+		"SIP/2.0 200 OK\r\nCSeq: 1 INVITE\r\nCall-ID: a84b4"} {
 		if _, err := Parse([]byte(s)); err == nil {
 			t.Errorf("accepted %q", s)
 		}

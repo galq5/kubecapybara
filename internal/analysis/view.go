@@ -167,6 +167,15 @@ type View struct {
 	DNSNames map[string]string
 	// Series holds resource samples (memory, CPU) per entity key, oldest first.
 	Series map[string][]model.ResourceSample
+	// MemTrend has samples from before the window of what grows.
+	MemTrend map[string][]model.ResourceSample
+
+	// Truncated is set when Edges only holds the busiest connections.
+	Truncated bool
+
+	// ipOwners are the pods (UID) whose sockets had an address in the window,
+	// "" when several did.
+	ipOwners map[string]string
 }
 
 // Seconds is the length of the window.
@@ -186,9 +195,6 @@ func Build(snaps []*model.Snapshot, meta *k8smeta.Meta, opts Options) *View {
 	if opts.ClusterDomain == "" {
 		opts.ClusterDomain = "cluster.local"
 	}
-	if opts.CostPerGB == 0 {
-		opts.CostPerGB = 0.01
-	}
 	if meta == nil {
 		meta = &k8smeta.Meta{Pods: map[string]*k8smeta.Pod{}, Nodes: map[string]*k8smeta.Node{}}
 		meta.Index()
@@ -201,6 +207,7 @@ func Build(snaps []*model.Snapshot, meta *k8smeta.Meta, opts Options) *View {
 		Nodes:    map[string]*NodeView{},
 		DNSNames: map[string]string{},
 		Series:   map[string][]model.ResourceSample{},
+		MemTrend: map[string][]model.ResourceSample{},
 	}
 	for _, s := range snaps {
 		if v.From.IsZero() || s.From.Before(v.From) {
@@ -209,11 +216,14 @@ func Build(snaps []*model.Snapshot, meta *k8smeta.Meta, opts Options) *View {
 		if s.To.After(v.To) {
 			v.To = s.To
 		}
+		v.Truncated = v.Truncated || s.Truncated
 		for ip, n := range s.DNSNames {
 			v.DNSNames[ip] = n
 		}
 		v.Nodes[s.Node] = &NodeView{Name: s.Node, Zone: meta.ZoneOf(s.Node), Stats: s.NodeStats, Collectors: s.Collectors, Version: s.Version}
 	}
+
+	v.ipOwners = model.IPOwners(snaps)
 
 	// listeners first: they resolve connections to localhost or a node address
 	listeners := map[string]string{} // node|port -> entity
@@ -255,10 +265,15 @@ func Build(snaps []*model.Snapshot, meta *k8smeta.Meta, opts Options) *View {
 			k := v.entityKey(id, s.Node)
 			v.Series[k] = append(v.Series[k], ser...)
 		}
+		for id, ser := range s.MemTrend {
+			k := v.entityKey(id, s.Node)
+			v.MemTrend[k] = append(v.MemTrend[k], ser...)
+		}
 	}
-	for k := range v.Series {
-		ser := v.Series[k]
-		sort.Slice(ser, func(i, j int) bool { return ser[i].Time.Before(ser[j].Time) })
+	for _, all := range []map[string][]model.ResourceSample{v.Series, v.MemTrend} {
+		for _, ser := range all {
+			sort.Slice(ser, func(i, j int) bool { return ser[i].Time.Before(ser[j].Time) })
+		}
 	}
 	sort.Slice(v.Events, func(i, j int) bool { return v.Events[i].Time.Before(v.Events[j].Time) })
 	sort.Slice(v.Crashes, func(i, j int) bool { return v.Crashes[i].Time.After(v.Crashes[j].Time) })
@@ -344,14 +359,36 @@ func (v *View) podEndpoint(p *k8smeta.Pod) Endpoint {
 	}
 }
 
+// podByIP returns the pod that had an address in the window of the view.
+func (v *View) podByIP(ip string) *k8smeta.Pod {
+	pods, uid := v.Meta.PodsByIP(ip, v.From, v.To), v.ipOwners[ip]
+	for _, p := range pods {
+		if p.UID == uid {
+			return p
+		}
+	}
+	if len(pods) > 0 {
+		return pods[0]
+	}
+	// a pod that is only known from its events comes without an address
+	if p := v.Meta.Pod(uid); p != nil && p.IP == "" && !p.HostNetwork && v.Meta.NodeByIP(ip) == nil && v.Meta.ServiceByIP(ip) == nil {
+		return p
+	}
+	return nil
+}
+
 // IPEndpoint resolves a remote IP address.
 func (v *View) IPEndpoint(ip, node string) Endpoint {
 	addr, err := netip.ParseAddr(ip)
 	if err == nil && addr.IsLoopback() {
 		return Endpoint{Kind: KindLocal, ID: "local@" + node, Name: "localhost", Node: node, IP: ip, Zone: v.Meta.ZoneOf(node)}
 	}
-	if p := v.Meta.PodByIP(ip); p != nil {
-		return v.podEndpoint(p)
+	if p := v.podByIP(ip); p != nil {
+		e := v.podEndpoint(p)
+		if e.IP == "" {
+			e.IP = ip
+		}
+		return e
 	}
 	if s := v.Meta.ServiceByIP(ip); s != nil {
 		return Endpoint{Kind: KindService, ID: "svc:" + s.Namespace + "/" + s.Name, Namespace: s.Namespace, Name: s.Name, IP: ip}
@@ -360,7 +397,7 @@ func (v *View) IPEndpoint(ip, node string) Endpoint {
 		return Endpoint{Kind: KindNode, ID: "node:" + n.Name, Name: n.Name, Node: n.Name, Zone: n.Zone, IP: ip}
 	}
 	e := Endpoint{Kind: KindExternal, ID: "ip:" + ip, IP: ip, DNSName: v.DNSNames[ip]}
-	if err == nil && (addr.IsPrivate() || addr.IsLinkLocalUnicast()) {
+	if err == nil && isPrivate(addr) {
 		e.Private = true
 		if e.DNSName == "" {
 			e.Kind = KindUnknown
@@ -384,6 +421,14 @@ type flow struct {
 	nodes                  map[string]bool
 }
 
+// sharedRange is used within clusters and VPNs, and never on the internet
+// (RFC 6598).
+var sharedRange = netip.MustParsePrefix("100.64.0.0/10")
+
+func isPrivate(a netip.Addr) bool {
+	return a.IsPrivate() || a.IsLinkLocalUnicast() || sharedRange.Contains(a.Unmap())
+}
+
 func isLoopback(ip string) bool {
 	a, err := netip.ParseAddr(ip)
 	return err == nil && a.IsLoopback()
@@ -397,7 +442,7 @@ func (v *View) buildEdges(listeners map[string]string) {
 			if isLoopback(p.Client) || isLoopback(p.Server) {
 				k.scope = s.Node
 				if uid, ok := strings.CutPrefix(p.Owner, "pod:"); ok {
-					if pod := v.Meta.Pods[uid]; pod == nil || !pod.HostNetwork {
+					if pod := v.Meta.Pod(uid); pod == nil || !pod.HostNetwork {
 						k.podScope = p.Owner
 					}
 				}
@@ -549,7 +594,7 @@ func (v *View) ownerEndpoint(key, ip string) Endpoint {
 	e := v.EntityEndpoint(entity, node)
 	// a host entity owning a socket with a pod IP is unusual; trust the IP
 	if e.Kind == KindHost || e.Kind == KindUnknown {
-		if p := v.Meta.PodByIP(ip); p != nil {
+		if p := v.podByIP(ip); p != nil {
 			return v.podEndpoint(p)
 		}
 	}

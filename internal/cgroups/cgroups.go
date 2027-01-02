@@ -16,7 +16,9 @@ import (
 )
 
 var (
-	podRe       = regexp.MustCompile(`pod([0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12})`)
+	// Static pods (the control plane of kubeadm clusters) have the hash of
+	// their manifest as UID, without dashes.
+	podRe       = regexp.MustCompile(`pod([0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}|[0-9a-f]{32}\b)`)
 	containerRe = regexp.MustCompile(`^(?:cri-containerd-|crio-|docker-|containerd-|libpod-)?([0-9a-f]{64})(?:\.scope)?$`)
 )
 
@@ -70,6 +72,9 @@ type Resolver struct {
 	mu      sync.RWMutex
 	byID    map[uint64]*Info
 	unknown map[uint64]time.Time // ids a rescan did not find (deleted cgroups)
+	// learned holds cgroups found by LookupPID since the scan in progress
+	// began, which may have passed their place before they were created.
+	learned map[uint64]bool
 	// gone holds cgroups that were removed: counters and events of a
 	// container that just exited still carry its id (ids are not reused).
 	gone map[uint64]goneInfo
@@ -144,7 +149,17 @@ func newInfo(rel string, st *syscall.Stat_t) *Info {
 
 // Scan walks the hierarchy and refreshes the ID map.
 func (r *Resolver) Scan() {
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
+	r.scan()
+}
+
+// scan is Scan with scanMu held.
+func (r *Resolver) scan() {
 	byID := map[uint64]*Info{}
+	r.mu.Lock()
+	r.learned = map[uint64]bool{}
+	r.mu.Unlock()
 	_ = filepath.WalkDir(r.root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil
@@ -166,6 +181,12 @@ func (r *Resolver) Scan() {
 	})
 	now := time.Now()
 	r.mu.Lock()
+	for id := range r.learned {
+		if info := r.byID[id]; info != nil && byID[id] == nil {
+			byID[id] = info // the next scan notices when it is gone
+		}
+	}
+	r.learned = nil
 	for id, info := range r.byID {
 		if _, ok := byID[id]; !ok {
 			r.gone[id] = goneInfo{info, now}
@@ -236,7 +257,7 @@ func (r *Resolver) Lookup(id uint64) *Info {
 	if skip || !r.mayScan(time.Now()) {
 		return unknown
 	}
-	r.Scan()
+	r.scan()
 	if info, _ = r.find(id); info != nil {
 		return info
 	}
@@ -263,6 +284,9 @@ func (r *Resolver) LookupPID(id uint64, procRoot string, pid uint32) *Info {
 	info := newInfo(rel, st)
 	r.mu.Lock()
 	r.byID[id] = info
+	if r.learned != nil {
+		r.learned[id] = true
+	}
 	delete(r.unknown, id)
 	r.mu.Unlock()
 	return info

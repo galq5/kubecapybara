@@ -30,11 +30,17 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # the objects in the repository are what releases are built from
+      - name: load the committed programs into the runner kernel (verifier) and run the live tests
+        run: make test-bpf
       - name: install clang and libbpf headers
         run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev
       - name: compile eBPF programs
         run: make generate
-      - name: load programs into the runner kernel (verifier) and run the live tests
+      # not the objects themselves: they differ between versions of clang
+      - name: committed Go bindings match the sources
+        run: git diff --exit-code -- 'internal/bpf/*.go' internal/bpf/sources.sha256
+      - name: the same tests with the programs of this compiler
         run: make test-bpf
 
   chart:
@@ -48,8 +54,15 @@ jobs:
         run: |
           helm template capybara charts/kubecapybara > /dev/null
           helm template capybara charts/kubecapybara -n observability \
-            --set namespace.create=true --set agent.l7=true --set metrics.serviceMonitor.enabled=true \
+            --set agent.l7=true --set metrics.serviceMonitor.enabled=true \
             --set rbac.viewers.groups={sre} --set imagePullSecrets[0].name=ghcr > /dev/null
           helm template capybara charts/kubecapybara --set controller.enabled=true --set hub.enabled=true \
             --set 'controller.doctor.mute={internet-egress}' --set-json 'controller.doctor.thresholds={"http-5xx-ratio":0.05}' \
             --set-json 'controller.slos=[{"name":"api","service":"shop/api","availability":99.5}]' > /dev/null
+          helm template capybara charts/kubecapybara --set controller.enabled=true --set hub.enabled=true \
+            --set rbac.create=false --set hub.serviceAccount.create=false --set controller.serviceAccount.create=false > no-rbac.yaml
+          if grep -E '^kind: (Cluster)?Role' no-rbac.yaml; then echo "rbac.create=false is ignored"; exit 1; fi
+      - name: the plain manifest runs the version of the chart
+        run: |
+          version=$(sed -n 's/^appVersion: "\(.*\)"/\1/p' charts/kubecapybara/Chart.yaml)
+          grep -F "kubecapybara-agent:$version" deploy/kubernetes/capybara.yaml

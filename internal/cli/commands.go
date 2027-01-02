@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/galq5/kubecapybara/internal/analysis"
 	"github.com/galq5/kubecapybara/internal/client"
+	"github.com/galq5/kubecapybara/internal/hub"
+	"github.com/galq5/kubecapybara/internal/k8smeta"
 	"github.com/galq5/kubecapybara/internal/model"
 	"github.com/galq5/kubecapybara/internal/render"
 	"github.com/galq5/kubecapybara/internal/tui"
@@ -42,7 +46,7 @@ Recommendations (cost, hygiene) are listed apart from the problems.
 --flat prints the plain ranked list; -o json always does.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if list {
-				listRules(os.Stdout)
+				listRules(o.stdout())
 				return nil
 			}
 			return o.runDoctorText(cmd.Context())
@@ -82,8 +86,8 @@ func (o *options) cmdEdges() *cobra.Command {
 				}
 				return edges
 			}, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.Edges(os.Stdout, st, r.View, o.filt(), sortBy, limit)
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.Edges(o.stdout(), st, r.View, o.filt(), sortBy, limit)
 				return nil
 			})
 		},
@@ -99,8 +103,8 @@ func (o *options) cmdPods() *cobra.Command {
 		Short: "Per-pod CPU, run queue, time breakdown, memory, throttling, DNS and HTTP summary",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.PodRows(r.View, o.filt()) }, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.Pods(os.Stdout, st, r.View, o.filt())
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.Pods(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -126,7 +130,7 @@ func (o *options) cmdPod() *cobra.Command {
 				out, in := res.View.EdgesOf(id)
 				return o.jsonOut(os.Stdout, map[string]any{"entity": res.View.Entity(id), "outgoing": out, "incoming": in, "events": res.View.EventsOf(id)})
 			}
-			render.Pod(os.Stdout, o.style(), res.View, id)
+			render.Pod(o.stdout(), o.style(), res.View, id)
 			return nil
 		},
 	}
@@ -138,10 +142,10 @@ func (o *options) cmdDNS() *cobra.Command {
 		Short: "DNS latency, failures, ndots waste per client and per DNS server replica",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
-				return render.FilterDNSNames(analysis.TopDNSNames(r.View, 100), o.filt())
+				return render.FilterDNSNames(r.View, o.filt(), 100)
 			}, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.DNS(os.Stdout, st, r.View, o.filt())
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.DNS(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -155,8 +159,8 @@ func (o *options) cmdHTTP() *cobra.Command {
 		Short: "HTTP/1.x rate, errors and latency per route and workload (agent --l7)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.HTTPRows(r.View, o.filt(), perPod) }, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.HTTP(os.Stdout, st, r.View, o.filt(), perPod)
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.HTTP(o.stdout(), st, r.View, o.filt(), perPod)
 				return nil
 			})
 		},
@@ -174,8 +178,8 @@ func (o *options) cmdNodes() *cobra.Command {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
 				return render.FilterNodeReports(analysis.NodeReports(r.View), o.filt())
 			}, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.Nodes(os.Stdout, st, r.View, o.filt(), 0)
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.Nodes(o.stdout(), st, r.View, o.filt(), 0)
 				return nil
 			})
 		},
@@ -196,7 +200,7 @@ func (o *options) cmdEvents() *cobra.Command {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
 				return render.FilterEvents(r.View, o.filt(), tm, limit, false)
 			}, func(st render.Style, r *tui.Result) error {
-				render.Events(os.Stdout, st, r.View, o.filt(), tm, limit)
+				render.Events(o.stdout(), st, r.View, o.filt(), tm, limit)
 				return nil
 			})
 		},
@@ -228,19 +232,23 @@ func (o *options) cmdRollout() *cobra.Command {
 					return err
 				}
 				if ns == "" {
-					ns = guessNamespace(res.View, name)
+					if ns, err = guessNamespace(res.View, workload); err != nil {
+						return err
+					}
 				}
 				rep, err := analysis.Rollout(res.View, ns, name)
 				if err != nil {
 					return err
 				}
 				if o.output == "json" {
+					o.warn(res)
 					return o.jsonOut(os.Stdout, rep)
 				}
 				if watch {
 					fmt.Print("\033[H\033[2J")
 				}
-				render.Rollout(os.Stdout, o.style(), rep)
+				o.warn(res)
+				render.Rollout(o.stdout(), o.style(), rep)
 				if !watch {
 					return nil
 				}
@@ -296,17 +304,35 @@ func parseWorkload(s string) (string, error) {
 	return k + "/" + name, nil
 }
 
-func guessNamespace(v *analysis.View, deploy string) string {
-	return guessWorkloadNamespace(v, "Deployment/"+deploy)
-}
-
-func guessWorkloadNamespace(v *analysis.View, workload string) string {
+// guessNamespace returns the namespace a workload ("Kind/name") runs in. If
+// several have one of that name, the user has to tell which is meant.
+func guessNamespace(v *analysis.View, workload string) (string, error) {
+	found := map[string]bool{}
 	for _, p := range v.Meta.Pods {
 		if p.Workload == workload {
-			return p.Namespace
+			found[p.Namespace] = true
 		}
 	}
-	return "default"
+	names := slices.Sorted(maps.Keys(found))
+	switch len(names) {
+	case 0:
+		return "default", nil
+	case 1:
+		return names[0], nil
+	}
+	_, name, _ := strings.Cut(workload, "/")
+	return "", fmt.Errorf("%s runs in the namespaces %s: give one with -n, or as %s/%s", workload, strings.Join(names, ", "), names[0], name)
+}
+
+// nodeOf returns the node an entity runs on, also without Kubernetes metadata.
+func nodeOf(v *analysis.View, id string, pod *k8smeta.Pod) string {
+	if pod != nil {
+		return pod.Node
+	}
+	if e := v.Entity(id); e != nil {
+		return e.Endpoint.Node
+	}
+	return ""
 }
 
 func (o *options) cmdStartup() *cobra.Command {
@@ -320,6 +346,7 @@ func (o *options) cmdStartup() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			o.warn(res)
 			_, pod, err := o.resolvePod(res.View, args[0])
 			if err != nil {
 				return err
@@ -334,7 +361,7 @@ func (o *options) cmdStartup() *cobra.Command {
 			if o.output == "json" {
 				return o.jsonOut(os.Stdout, rep)
 			}
-			render.Startup(os.Stdout, o.style(), rep)
+			render.Startup(o.stdout(), o.style(), rep)
 			return nil
 		},
 	}
@@ -359,6 +386,7 @@ func (o *options) cmdWhyCrash() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			o.warn(res)
 			id, _, err := o.resolvePod(res.View, args[0])
 			if err != nil {
 				return err
@@ -366,7 +394,7 @@ func (o *options) cmdWhyCrash() *cobra.Command {
 			if o.output == "json" {
 				return o.jsonOut(os.Stdout, analysis.CrashesOf(res.View, id))
 			}
-			render.Crashes(os.Stdout, o.style(), res.View, id)
+			render.Crashes(o.stdout(), o.style(), res.View, id)
 			return nil
 		},
 	}
@@ -380,7 +408,7 @@ func (o *options) cmdSecurity() *cobra.Command {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
 				return map[string]any{"undeclaredPorts": render.FilterUndeclaredPorts(r.View, o.filt()), "egress": render.FilterEgress(r.View, o.filt())}
 			}, func(st render.Style, r *tui.Result) error {
-				render.Security(os.Stdout, st, r.View, o.filt())
+				render.Security(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -405,11 +433,12 @@ func (o *options) cmdCost() *cobra.Command {
 				by = "team"
 			}
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
-				return map[string]any{"groups": analysis.CostByGroup(r.View, label, price, egress), "crossZone": analysis.CrossZoneCosts(r.View)}
+				return map[string]any{"groups": render.FilterGroupCosts(analysis.CostByGroup(r.View, label, price, egress), by, o.filt()),
+					"crossZone": render.FilterCrossZone(analysis.CrossZoneCosts(r.View), o.filt())}
 			}, func(st render.Style, r *tui.Result) error {
-				render.Section(os.Stdout, st, "Cost per "+by)
-				render.CostByGroup(os.Stdout, st, analysis.CostByGroup(r.View, label, price, egress), by, o.filt())
-				render.Cost(os.Stdout, st, r.View, o.filt(), price)
+				render.Section(o.stdout(), st, "Cost per "+by)
+				render.CostByGroup(o.stdout(), st, analysis.CostByGroup(r.View, label, price, egress), by, o.filt())
+				render.Cost(o.stdout(), st, r.View, o.filt(), price)
 				return nil
 			})
 		},
@@ -437,14 +466,9 @@ func (o *options) cmdMap() *cobra.Command {
 			}
 			o.warn(res)
 			edges, health := analysis.DependencyMap(res.View, res.Findings)
-			if o.filter != "" {
-				var kept []analysis.MapEdge
-				for _, e := range edges {
-					if strings.Contains(e.From, o.filter) || strings.Contains(e.To, o.filter) {
-						kept = append(kept, e)
-					}
-				}
-				edges = kept
+			edges = render.FilterMapEdges(edges, o.filt())
+			if o.output == "json" {
+				format = "json"
 			}
 			switch format {
 			case "mermaid":
@@ -491,10 +515,12 @@ func (o *options) cmdNetpol() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if ns == "" {
-				ns = guessWorkloadNamespace(res.View, workload)
-			}
 			o.warn(res)
+			if ns == "" {
+				if ns, err = guessNamespace(res.View, workload); err != nil {
+					return err
+				}
+			}
 			suggest := analysis.SuggestNetworkPolicy
 			if partial {
 				suggest = analysis.SuggestPartialNetworkPolicy
@@ -527,17 +553,13 @@ func (o *options) cmdProfile() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			o.warn(res)
 			id, pod, err := o.resolvePod(res.View, args[0])
 			if err != nil {
 				return err
 			}
-			node := ""
-			if pod != nil {
-				node = pod.Node
-			} else if e := res.View.Entity(id); e != nil {
-				node = e.Endpoint.Node
-			}
-			fmt.Fprintf(os.Stderr, "profiling %s on node %s for %s…\n", id, node, dur)
+			node := nodeOf(res.View, id, pod)
+			fmt.Fprintf(os.Stderr, "profiling %s on node %s for %s...\n", id, node, dur)
 			prof, err := o.src.Profile(cmd.Context(), node, id, int(dur.Seconds()), hz)
 			if err != nil {
 				return err
@@ -551,7 +573,7 @@ func (o *options) cmdProfile() *cobra.Command {
 			if o.output == "json" {
 				return o.jsonOut(os.Stdout, prof)
 			}
-			render.Profile(os.Stdout, o.style(), prof, n)
+			render.Profile(o.stdout(), o.style(), prof, n)
 			return nil
 		},
 	}
@@ -566,6 +588,7 @@ func (o *options) cmdSnapshot() *cobra.Command {
 	var out string
 	c := &cobra.Command{
 		Use:   "snapshot",
+		Args:  cobra.NoArgs,
 		Short: "Save the current window (and baseline) with cluster metadata to a file for sharing",
 		Long:  "Writes a self-contained bundle. Open it later with: kubectl capybara --from-file <file> [doctor|top|...]",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -580,9 +603,24 @@ func (o *options) cmdSnapshot() *cobra.Command {
 			}
 			b := client.Bundle{Created: time.Now(), From: from, To: to, Snapshots: snaps}
 			if o.baseline > 0 {
-				b.Baseline, _ = o.src.Snapshots(ctx, from.Add(-o.baseline), from, true)
+				var errs []error
+				b.Baseline, errs = o.src.Snapshots(ctx, from.Add(-o.baseline), from, true)
+				for _, e := range errs {
+					fmt.Fprintln(os.Stderr, "warning: baseline:", e)
+				}
 			}
-			b.Meta, _ = o.src.Meta(ctx)
+			var err error
+			if b.Meta, err = o.src.Meta(ctx); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: kubernetes metadata unavailable:", err)
+			}
+			if err := o.needMeta(b.Meta, err); err != nil {
+				return err
+			}
+			if o.namespace != "" { // the file is to be shared: no data of other namespaces
+				sc := hub.Scope{Namespace: o.namespace}
+				b.Snapshots, b.Baseline = hub.Apply(b.Snapshots, b.Meta, sc), hub.Apply(b.Baseline, b.Meta, sc)
+				b.Meta = hub.PruneMeta(b.Meta, slices.Concat(b.Snapshots, b.Baseline), o.namespace)
+			}
 			if out == "" {
 				out = fmt.Sprintf("capybara-snapshot-%s.json", time.Now().Format("20060102-150405"))
 			}
@@ -625,8 +663,8 @@ func (o *options) cmdRightsize() *cobra.Command {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
 				return render.FilterRightsize(analysis.Rightsize(r.View, price), o.filt())
 			}, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.Rightsize(os.Stdout, st, r.View, o.filt(), price)
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.Rightsize(o.stdout(), st, r.View, o.filt(), price)
 				return nil
 			})
 		},
@@ -645,8 +683,8 @@ func (o *options) cmdServices() *cobra.Command {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
 				return render.FilterServiceBalances(analysis.ServiceBalances(r.View), o.filt())
 			}, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.Services(os.Stdout, st, r.View, o.filt())
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.Services(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -661,8 +699,8 @@ func (o *options) cmdOOM() *cobra.Command {
 			if f := cmd.Flag("window"); f == nil || !f.Changed {
 				o.window = 10 * time.Minute
 			}
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return analysis.OOMRisks(r.View) }, func(st render.Style, r *tui.Result) error {
-				render.OOMRisks(os.Stdout, st, r.View)
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.FilterOOMRisks(r.View, o.filt()) }, func(st render.Style, r *tui.Result) error {
+				render.OOMRisks(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -677,8 +715,8 @@ func (o *options) cmdDB() *cobra.Command {
 		Short:   "Slowest and failing database statements per workload: Postgres, MySQL, Redis, Cassandra, Kafka, MongoDB, Memcached (agent --l7, plaintext only)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.DBRows(r.View, o.filt(), perPod) }, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.DB(os.Stdout, st, r.View, o.filt(), perPod)
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.DB(o.stdout(), st, r.View, o.filt(), perPod)
 				return nil
 			})
 		},
@@ -693,9 +731,9 @@ func (o *options) cmdVoIP() *cobra.Command {
 		Aliases: []string{"sip", "rtp", "calls"},
 		Short:   "SIP calls (answer ratio, failures, post-dial delay) and RTP quality (loss, jitter, one-way audio) per pod (agent --voip)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return analysis.VoIP(r.View) }, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.VoIP(os.Stdout, st, r.View, o.filt())
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.FilterVoIP(r.View, o.filt()) }, func(st render.Style, r *tui.Result) error {
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.VoIP(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -708,8 +746,8 @@ func (o *options) cmdFiles() *cobra.Command {
 		Short: "Which files pods wait on: slow reads, writes and fsyncs with filesystem type (agent --files)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.FileRows(r.View, o.filt()) }, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.Files(os.Stdout, st, r.View, o.filt())
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.Files(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -728,8 +766,8 @@ func (o *options) cmdOutliers() *cobra.Command {
 			return o.simple(cmd.Context(), false, func(r *tui.Result) any {
 				return render.FilterOutliers(analysis.Outliers(r.View), o.filt())
 			}, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.Outliers(os.Stdout, st, r.View, o.filt())
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.Outliers(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -764,7 +802,7 @@ window (default 1h). HTTP/1.x data requires the agent's --l7 flag.`,
 			if o.output == "json" {
 				return o.jsonOut(os.Stdout, st)
 			}
-			render.SLOs(os.Stdout, o.style(), st)
+			render.SLOs(o.stdout(), o.style(), st)
 			return nil
 		},
 	}
@@ -782,10 +820,10 @@ func (o *options) cmdPools() *cobra.Command {
 			}
 			o.warn(res)
 			if o.output == "json" {
-				return o.jsonOut(os.Stdout, analysis.Pools(res.View, res.Base))
+				return o.jsonOut(os.Stdout, render.FilterPools(analysis.Pools(res.View, res.Base), o.filt()))
 			}
-			render.Header(os.Stdout, o.style(), res.View, o.src.Describe())
-			render.Pools(os.Stdout, o.style(), res.View, res.Base, o.filt())
+			render.Header(o.stdout(), o.style(), res.View, o.src.Describe())
+			render.Pools(o.stdout(), o.style(), res.View, res.Base, o.filt())
 			return nil
 		},
 	}
@@ -838,6 +876,7 @@ func (o *options) cmdIncident() *cobra.Command {
 						}
 						return
 					}
+					snaps = hub.Apply(snaps, meta, hub.Scope{Namespace: o.namespace})
 					v := analysis.Build(snaps, meta, o.aopts())
 					v.From, v.To = f, f.Add(step)
 					views[i] = v
@@ -856,13 +895,19 @@ func (o *options) cmdIncident() *cobra.Command {
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "warning: cluster changes unavailable:", err)
 			}
-			items := analysis.Incident(vs, whole.View, changes)
+			if o.namespace != "" {
+				changes = slices.DeleteFunc(changes, func(c k8smeta.Change) bool {
+					return c.Namespace != "" && c.Namespace != o.namespace // those of nodes have none
+				})
+			}
+			// filtered last: the cause of an item may not match
+			items := render.FilterTimeline(analysis.Incident(vs, whole.View, changes), o.filt())
 			if o.output == "json" {
 				return o.jsonOut(os.Stdout, items)
 			}
 			st := o.style()
-			fmt.Printf("%s %s → %s (%d steps of %s)\n\n", st.Title("incident timeline"), from.UTC().Format("15:04:05"), to.UTC().Format("15:04:05"), len(vs), step.Round(time.Second))
-			render.Incident(os.Stdout, st, items)
+			fmt.Fprintf(o.stdout(), "%s %s → %s (%d steps of %s)\n\n", st.Title("incident timeline"), from.UTC().Format("15:04:05"), to.UTC().Format("15:04:05"), len(vs), step.Round(time.Second))
+			render.Incident(o.stdout(), st, items)
 			return nil
 		},
 	}
@@ -888,6 +933,7 @@ func (o *options) cmdProfileDiff() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			o.warn(res)
 			v := res.View
 			type target struct {
 				id, node, name string
@@ -900,9 +946,9 @@ func (o *options) cmdProfileDiff() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					t := target{id: id, name: q}
+					t := target{id: id, name: q, node: nodeOf(v, id, pod)}
 					if pod != nil {
-						t.node, t.name = pod.Node, pod.Namespace+"/"+pod.Name
+						t.name = pod.Namespace + "/" + pod.Name
 					}
 					if i == 0 {
 						a = t
@@ -916,19 +962,29 @@ func (o *options) cmdProfileDiff() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				_, dname, _ := strings.Cut(wl, "/")
+				kind, dname, _ := strings.Cut(wl, "/")
+				if kind != "Deployment" {
+					return fmt.Errorf("profile-diff compares the revisions of Deployments, got %s: use --pods a,b to compare two pods", kind)
+				}
 				if ns == "" {
-					ns = guessNamespace(v, dname)
+					if ns, err = guessNamespace(v, wl); err != nil {
+						return err
+					}
 				}
 				rep, err := analysis.Rollout(v, ns, dname)
 				if err != nil {
 					return err
 				}
-				if len(rep.Groups) < 2 {
+				if len(rep.Groups) < 2 || rep.Groups[1].Gone {
 					return fmt.Errorf("deployment %s/%s runs a single revision: use --pods a,b to compare two pods", ns, dname)
 				}
 				pick := func(g *analysis.RolloutGroup) target {
 					p := g.Pods[0]
+					for _, x := range g.Pods { // one that stays for as long as the profile takes
+						if p.Deleting && !x.Deleting {
+							p = x
+						}
+					}
 					return target{id: "pod:" + p.UID, node: p.Node, name: fmt.Sprintf("%s (rev %s)", p.Name, g.Revision)}
 				}
 				a, b = pick(rep.Groups[1]), pick(rep.Groups[0])
@@ -936,7 +992,7 @@ func (o *options) cmdProfileDiff() *cobra.Command {
 				return fmt.Errorf("give a deployment or --pods old,new")
 			}
 			secs := int(dur.Seconds())
-			fmt.Fprintf(os.Stderr, "profiling %s and %s for %s…\n", a.name, b.name, dur)
+			fmt.Fprintf(os.Stderr, "profiling %s and %s for %s...\n", a.name, b.name, dur)
 			var pa, pb *model.Profile
 			var ea, eb error
 			if a.node != b.node { // one profile per node at a time: parallel only across nodes
@@ -957,7 +1013,7 @@ func (o *options) cmdProfileDiff() *cobra.Command {
 			if o.output == "json" {
 				return o.jsonOut(os.Stdout, analysis.ProfileDiff(pa, pb))
 			}
-			render.ProfileDiff(os.Stdout, o.style(), pa, pb, a.name, b.name, n)
+			render.ProfileDiff(o.stdout(), o.style(), pa, pb, a.name, b.name, n)
 			return nil
 		},
 	}
@@ -974,9 +1030,9 @@ func (o *options) cmdControlPlane() *cobra.Command {
 		Aliases: []string{"cp", "etcd"},
 		Short:   "Health of etcd, API server, scheduler, controller manager and cluster DNS pods",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return analysis.ControlPlane(r.View) }, func(st render.Style, r *tui.Result) error {
-				render.Header(os.Stdout, st, r.View, o.src.Describe())
-				render.ControlPlane(os.Stdout, st, r.View, o.filt())
+			return o.simple(cmd.Context(), false, func(r *tui.Result) any { return render.FilterControlPlane(r.View, o.filt()) }, func(st render.Style, r *tui.Result) error {
+				render.Header(o.stdout(), st, r.View, o.src.Describe())
+				render.ControlPlane(o.stdout(), st, r.View, o.filt())
 				return nil
 			})
 		},
@@ -995,22 +1051,19 @@ func (o *options) cmdCounters() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			o.warn(res)
 			id, pod, err := o.resolvePod(res.View, args[0])
 			if err != nil {
 				return err
 			}
-			node := ""
-			if pod != nil {
-				node = pod.Node
-			}
-			c, err := o.src.Counters(cmd.Context(), node, id, int(dur.Seconds()))
+			c, err := o.src.Counters(cmd.Context(), nodeOf(res.View, id, pod), id, int(dur.Seconds()))
 			if err != nil {
 				return err
 			}
 			if o.output == "json" {
 				return o.jsonOut(os.Stdout, c)
 			}
-			render.Counters(os.Stdout, o.style(), c)
+			render.Counters(o.stdout(), o.style(), c)
 			return nil
 		},
 	}

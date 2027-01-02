@@ -32,6 +32,8 @@ type NetNetEvent struct {
 	Family    uint8
 	Addr      [16]uint8
 	Comm      [16]int8
+	Inode     uint32
+	Pad       uint32
 }
 
 type NetPairKey struct {
